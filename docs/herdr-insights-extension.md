@@ -101,18 +101,25 @@ rubber squeak. Clicks are recorded independently in the background; there is no
 Saving label, busy gate, or Undo button. No prompt is sent to the agent. A cleanup
 operation can append compensating records without erasing the audit log.
 
-PID-specific Claude metadata is checked against process start identity. Explicit
-labels and resume arguments are additional evidence; resume arguments describe
-the launch session and may become stale after an in-process session switch.
-Known Codex session models are looked up in read-only thread metadata. For a
-shared-daemon TUI without an explicit session argument, the model displayed in
-the current terminal footer is captured with `modelEvidence: terminal-footer`.
-Only status-bar-shaped rows at the bottom of the current screen are accepted;
-chat mentions and global defaults are excluded, and no screen text is persisted.
-This can resolve the model while the session identity remains unknown. Claude
-uses the last reported model in the exact session. Unknown session/model fields
-remain unknown. Directory recency is never used to guess identity. The foreground
-PID is rechecked before saving, to reject process changes during resolution.
+Every tool uses the same model-evidence pipeline. Explicit `insights.model` or
+`agent.model` terminal labels take priority. The current visible footer is read
+before slower session lookups and recognized by its status-bar structure, without
+a tool, provider, or model-name whitelist. Supported structures include delimited
+model/effort columns and multi-column thinking/directory/context footers. Display
+labels such as `K3.1 Pro` are kept as displayed; no API model ID is invented.
+Screen text, chat mentions, and global defaults are never persisted as evidence.
+The footer fallback works even when a remote session helper is unavailable.
+
+Generic `--model`, `-m`, and `--model=...` launch arguments remain fallback evidence;
+they may become stale after an in-process model switch. Optional process-linked
+session readers enrich identity: PID-specific Claude metadata is checked against
+process start identity, known Codex sessions use read-only thread metadata, and
+Claude uses the last reported model in the exact session. Resume arguments also
+describe launch identity and may become stale. A model can be resolved while the
+session ID remains unknown. Directory recency is never used to guess identity.
+The foreground PID is rechecked before saving to reject process changes during
+resolution. Unsupported footer layouts remain unknown until explicit metadata
+is supplied or a structural parser is added.
 
 The command-line `actions.mjs clear <data-directory>` clears Scream records only,
 keeping a private rollback copy. A timestamp marker prevents a click started

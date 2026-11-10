@@ -7,7 +7,7 @@ import { exportSnapshot, validateExport, fleetSnapshots, mergeFleet } from "../.
 import { appendEvent, clearScreams, collectNudges, nudgeEvent, readUserEvents } from "../../herdr-insights/mods/insights/core/events.mjs";
 import { parseBillingCache, parseUsageCsv } from "../../herdr-insights/mods/insights/core/cursor.mjs";
 import { deriveDashboard, eventStatistics } from "../../herdr-insights/mods/insights/analytics.js";
-import { codexFooterModel, resolveSession } from "../../herdr-insights/mods/insights/core/session.mjs";
+import { terminalFooterModel, resolveSession } from "../../herdr-insights/mods/insights/core/session.mjs";
 import { captureScream } from "../../herdr-insights/mods/insights/actions.mjs";
 import { cursorSnapshot } from "../../herdr-insights/mods/insights/core/cursor.mjs";
 import { DatabaseSync } from "node:sqlite";
@@ -140,15 +140,64 @@ test("chicken button precedes native right controls, reacts immediately, and nev
   assert.throws(() => withScreamControl("unsupported tabs"));
 });
 
-test("Codex model comes from the actual footer, not a model mentioned in a prompt", () => {
+test("models come from the current status bar without a provider or tool whitelist", () => {
   const classic = "GPT-6.1-Sol high · ~/work · Task · Main [default]";
   const modern = "Context 20% used · 475K window · GPT-6-Astra high · weekly 60% left";
-  assert.equal(codexFooterModel(classic), "gpt-6.1-sol");
-  assert.equal(codexFooterModel(modern), "gpt-6-astra");
-  assert.equal(codexFooterModel("› use GPT-6-Astra high · Main"), null);
-  assert.equal(codexFooterModel("The config model is gpt-6-astra"), null);
-  assert.equal(codexFooterModel("› GPT-6-Astra high · Main\n" + classic), "gpt-6.1-sol");
-  assert.equal(codexFooterModel(classic + "\n".repeat(10) + "unrelated output"), null, "old scrollback is not current model evidence");
+  assert.equal(terminalFooterModel(classic), "gpt-6.1-sol");
+  assert.equal(terminalFooterModel(modern), "gpt-6-astra");
+  assert.equal(terminalFooterModel("unlisted-provider/future-model high · ~/work · Main"), "unlisted-provider/future-model");
+  const thinking = "Never Ask  K3.1 Pro thinking: high  /opt/tiger/verl  branch [+1 -0]    ctrl+o expand\n   context: 8% (77.5k/1M)";
+  assert.equal(terminalFooterModel(thinking), "K3.1 Pro");
+  assert.equal(terminalFooterModel(thinking.replace("K3.1 Pro", "Future 4 Turbo")), "Future 4 Turbo");
+  assert.equal(terminalFooterModel("› use GPT-6-Astra high · Main"), null);
+  assert.equal(terminalFooterModel("The config model is gpt-6-astra"), null);
+  assert.equal(terminalFooterModel("› " + thinking), null);
+  assert.equal(terminalFooterModel("K3.1 Pro thinking: high\ncontext: 8%"), null, "body text without status-bar layout is not evidence");
+  assert.equal(terminalFooterModel("Never Ask  K3.1 Pro thinking: high  /repo  ctrl+o expand"), null, "require the accompanying context status");
+  assert.equal(terminalFooterModel("› GPT-6-Astra high · Main\n" + classic), "gpt-6.1-sol");
+  assert.equal(terminalFooterModel(classic + "\n".repeat(10) + "unrelated output"), null, "old scrollback is not current model evidence");
+});
+
+test("generic model labels and launch flags work for previously unknown tools", async () => {
+  for (const argv of [["future-tool", "--model", "future-v3"], ["future-tool", "--model=future-v3"]]) {
+    const resolved = await resolveSession({ status: { app: "future-tool" }, foreground: { argv } }, "/nonexistent");
+    assert.equal(resolved.model, "future-v3"); assert.equal(resolved.modelEvidence, "launch-argument");
+  }
+  const labeled = await resolveSession({ status: { app: "future-tool" }, labels: { "agent.model": "live-v4" } }, "/nonexistent");
+  assert.equal(labeled.model, "live-v4"); assert.equal(labeled.modelEvidence, "explicit-label");
+});
+
+test("remote feedback can read the displayed model without a deployed tool-specific resolver", async (t) => {
+  const directory = await temporary(t);
+  const terminal = { status: { app: "kimi-code" }, foreground: { pid: 100, argv: ["kimi-code"] } };
+  const event = await captureScream(directory, { terminal: "devbox/t2", machine: "devbox" }, {
+    runner: async (_program, args) => {
+      if (args[0] === "get") return JSON.stringify(terminal);
+      if (args[0] === "machine") return JSON.stringify({ machines: [{ name: "devbox", id: "machine-id" }] });
+      if (args[0] === "read") return "PRIVATE_PROMPT\nNever Ask  K3.1 Pro thinking: high  /repo  ctrl+o expand\n  context: 8% (80k/1M)";
+      throw new Error("No remote helper available");
+    },
+  });
+  assert.equal(event.tool, "kimi-code"); assert.equal(event.machine, "remote:machine-id");
+  assert.equal(event.model, "K3.1 Pro"); assert.equal(event.modelEvidence, "terminal-footer");
+  assert.equal(event.sessionId, "");
+  assert.equal((await readFile(path.join(directory, "events.jsonl"), "utf8")).includes("PRIVATE_PROMPT"), false);
+});
+
+test("explicit model metadata wins over a footer and a changed process invalidates attribution", async (t) => {
+  const directory = await temporary(t);
+  const terminal = { status: { app: "future-tool" }, foreground: { pid: 100 }, labels: { "agent.model": "live-model" } };
+  for (const changed of [false, true]) {
+    let reads = 0;
+    const event = await captureScream(directory, { terminal: "t2" }, {
+      runner: async (_program, args) => args[0] === "get"
+        ? JSON.stringify({ ...terminal, foreground: { pid: changed && reads++ ? 101 : 100 } })
+        : "other-model high · ~/work · Main",
+    });
+    assert.equal(event.model, changed ? "unknown" : "live-model");
+    assert.equal(event.modelEvidence, changed ? "unknown" : "explicit-label");
+    if (changed) assert.equal(event.attribution, "process-changed");
+  }
 });
 
 test("new local Codex feedback records a verified footer model while leaving unproven session identity empty", async (t) => {
