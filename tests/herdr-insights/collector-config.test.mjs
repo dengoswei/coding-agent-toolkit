@@ -428,8 +428,9 @@ test("default config and empty input include Pi, Codex, OpenCode, Claude Code an
       label: "Antigravity",
       adapter: "antigravity",
       enabled: true,
-      roots: ["~/.gemini/antigravity-cli/conversations", "~/.gemini/antigravity-cli/brain"],
+      roots: ["~/.gemini/antigravity/conversations", "~/.gemini/antigravity/brain", "~/.gemini/antigravity-ide/conversations", "~/.gemini/antigravity-ide/brain", "~/.gemini/antigravity-cli/conversations", "~/.gemini/antigravity-cli/brain"],
     },
+    { id: "gemini", label: "Gemini CLI", adapter: "gemini", enabled: true, roots: ["~/.gemini/tmp"] },
   ];
   assert.deepEqual(DEFAULT_CONFIG.sources, expectedSources);
   assert.deepEqual(defaultConfig().sources, expectedSources);
@@ -474,7 +475,7 @@ test("untouched pre-Claude default stores gain Claude Code and scan local sessio
   const result = await snapshot(context);
   assert.deepEqual(
     result.config.sources.map((source) => source.id),
-    ["pi", "codex", "opencode", "claude", "antigravity"],
+    ["pi", "codex", "opencode", "claude", "antigravity", "gemini"],
   );
   assert.equal(result.sourceStats.claude.status, "ok");
   assert.equal(result.rows.some((row) => row.harness === "claude"), true);
@@ -523,7 +524,7 @@ test("configure with untouched legacy defaults keeps Claude and cached history",
   const result = await configure(context, { sources: legacyConfig.sources });
   assert.deepEqual(
     result.config.sources.map((source) => source.id),
-    ["pi", "codex", "opencode", "claude", "antigravity"],
+    ["pi", "codex", "opencode", "claude", "antigravity", "gemini"],
   );
   assert.equal(
     result.rows.some((row) => row.session === "pi:removed" && row.model === "gpt-old"),

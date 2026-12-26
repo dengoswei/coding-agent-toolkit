@@ -14,6 +14,10 @@ import { readWorkerClaim, writeFence } from "../../herdr-insights/mods/insights/
 import { ensureIndexer } from "../../herdr-insights/mods/insights/core/indexer-control.mjs";
 import { readLiveProgress } from "../../herdr-insights/mods/insights/core/progress.mjs";
 import { isProcessAlive, sleep } from "../../herdr-insights/mods/insights/core/util.mjs";
+import { prepareRemoteStore, runRemoteExport, runtimeIdentity } from "../../herdr-insights/mods/insights/remote-export.mjs";
+import { normalizeConfig } from "../../herdr-insights/mods/insights/core/config.mjs";
+import { fleetSnapshots } from "../../herdr-insights/mods/insights/core/fleet.mjs";
+import { run as present } from "../../herdr-insights/mods/insights/presenter.mjs";
 
 const collector = new URL("../../herdr-insights/mods/insights/collector.mjs", import.meta.url);
 function vi(value) {
@@ -100,6 +104,119 @@ test("Antigravity SQLite: model attribution, token accounting, step day, read-on
   assert.equal((await readFile(context.store, "utf8")).includes("PRIVATE_"), false);
   const warm = await run(context);
   assert.equal(warm.stats.filesRead, 0); assert.equal(warm.stats.unchangedFiles, 1); assert.equal(total(warm), 40);
+});
+
+test("remote export finishes a pending Antigravity database without a detached worker", async (t) => {
+  const context = await env(t);
+  database(context, "conv", [
+    { idx: 0, ...generation() },
+    { idx: 1, step: 2, ...generation({ id: "response-two", step: 2 }) },
+  ]).db.close();
+  const store = emptyStore(normalizeConfig({ sources: context.sources }));
+  const interrupted = await scanSources(store, { home: context.home, deadline: 1, now: () => 1 });
+  assert.equal(interrupted.abortedFile?.adapter, "antigravity");
+  assert.equal(snapshotRows(store).length, 0);
+  store.scan.status = "partial";
+  store.scan.pendingFile = interrupted.abortedFile;
+
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const remoteStore = await prepareRemoteStore({ home: context.home, timezone,
+    machineId: "fixture", instance: await runtimeIdentity() });
+  await writeFile(remoteStore, JSON.stringify(store));
+  const remoteExport = new URL("../../herdr-insights/mods/insights/remote-export.mjs", import.meta.url);
+  const { stdout } = await promisify(execFile)(process.execPath, [remoteExport.pathname], {
+    env: { ...process.env, HOME: context.home, USERPROFILE: context.home, TZ: timezone, HERDR_INSIGHTS_MACHINE_ID: "fixture" },
+  });
+  const snapshot = JSON.parse(stdout);
+  assert.equal(snapshot.scan.status, "complete");
+  assert.equal(snapshot.rows[0].model, "gemini-test");
+  assert.equal(total(snapshot), 80);
+  assert.equal(await readWorkerClaim(remoteStore), null);
+});
+
+test("remote usage survives repeated deadlines and reports incomplete coverage through the dashboard", async (t) => {
+  const context = await env(t);
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const remoteStore = await prepareRemoteStore({ home: context.home, timezone,
+    machineId: process.env.HERDR_INSIGHTS_MACHINE_ID || "standalone", instance: await runtimeIdentity() });
+  await writeFile(remoteStore, JSON.stringify(emptyStore(normalizeConfig({ sources: context.sources }))));
+  await mkdir(path.dirname(context.store), { recursive: true });
+  await writeFile(path.join(path.dirname(context.store), "integrations.json"), JSON.stringify({ enabled: true }));
+
+  const start = Date.now();
+  const scan = (elapsed, overBudget = false) => {
+    let tick = start + elapsed;
+    return runRemoteExport({ home: context.home, now: () => {
+      const at = tick;
+      if (overBudget) tick += 9_000;
+      return at;
+    } });
+  };
+  database(context, "existing").db.close();
+  const initial = await scan(0);
+  assert.equal(initial.scan.status, "complete");
+  assert.equal(total(initial), 40);
+
+  database(context, "99-slow", [
+    { idx: 0, ...generation({ id: "slow-one" }) },
+    { idx: 1, step: 2, ...generation({ id: "slow-two", step: 2 }) },
+  ]).db.close();
+  assert.equal((await scan(1_000, true)).scan.status, "partial");
+  database(context, "00-ready", [{ idx: 0, ...generation({ id: "ready", model: "gemini-ready" }) }]).db.close();
+  const blocked = await scan(40_000, true);
+  assert.equal(blocked.scan.deferred, 1);
+  assert.equal(blocked.dataAsOf, initial.dataAsOf, "a saved timeout cannot advance usage freshness");
+  assert.equal(total(blocked), 40);
+
+  const corrupt = database(context, "broken", [{ idx: 0, data: Buffer.from([0]) }]);
+  corrupt.db.close();
+  const partial = await scan(80_000);
+  assert.equal(partial.scan.status, "degraded");
+  assert.equal(partial.scan.deferred, 1);
+  assert.deepEqual(partial.scan.sourceErrors, { agy: 1 });
+  assert.equal(partial.rows.find((row) => row.model === "gemini-ready")?.tokens.total, 40);
+  assert.equal(total(partial), 80);
+  assert.ok(Date.parse(partial.dataAsOf) > Date.parse(blocked.dataAsOf));
+
+  const retried = await scan(150_000);
+  assert.equal(retried.scan.deferred, 0);
+  assert.equal(retried.scan.status, "degraded", "decode errors alone make coverage incomplete");
+  assert.equal(retried.lastCompletedScanAt, initial.lastCompletedScanAt);
+  assert.equal(total(retried), 160);
+  const unchanged = await scan(160_000);
+  assert.equal(unchanged.dataAsOf, retried.dataAsOf, "a failed scan cannot verify freshness");
+
+  let incoming = unchanged;
+  const runner = async (_command, args) => {
+    if (args[0] === "machine") return JSON.stringify({ machines: [{ id: "devbox", name: "Devbox", state: "connected" }] });
+    if (args.includes("command -v node")) return "/fixture/node";
+    if (args.includes("-e")) return JSON.stringify({ node: "/fixture/node", bundle: "/fixture/bundle" });
+    return JSON.stringify(incoming);
+  };
+  await fleetSnapshots(context.store, { refresh: true, runner, now: start + 160_000 });
+  const dashboard = async (machine = "all") => {
+    const options = JSON.stringify({ period: "all", filters: { machine } });
+    const { stdout } = await present(["prepare", "--store", context.store, "--home", context.home, "--options", options]);
+    const presentation = JSON.parse(stdout);
+    assert.equal(presentation.error, null);
+    return presentation.dashboard;
+  };
+  const incomplete = await dashboard();
+  assert.equal(incomplete.leaders.totalTokens, 160);
+  assert.deepEqual(incomplete.coverageIssues, ["Devbox: 1 scan error (agy: 1)"]);
+  assert.deepEqual((await dashboard("local")).coverageIssues, []);
+  assert.equal(JSON.stringify(incoming).includes(context.home), false);
+
+  const repaired = new DatabaseSync(corrupt.file);
+  const response = generation({ id: "repaired", model: "gemini-repaired" });
+  repaired.prepare("UPDATE gen_metadata SET data = ?").run(response.data);
+  repaired.close();
+  incoming = await scan(230_000);
+  assert.equal(incoming.scan.status, "complete");
+  await fleetSnapshots(context.store, { refresh: true, runner, now: start + 230_000 });
+  const recovered = await dashboard();
+  assert.equal(recovered.leaders.totalTokens, 200);
+  assert.deepEqual(recovered.coverageIssues, []);
 });
 
 test("Antigravity SQLite supersedes a cached transcript without duplicate totals", async (t) => {

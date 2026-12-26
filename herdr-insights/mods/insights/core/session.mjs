@@ -1,8 +1,14 @@
 // Resolve only process-linked evidence. Directory recency is never identity.
-import { readFile, open } from "node:fs/promises";
+import { readFile, open, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+function validModel(value) {
+  return typeof value === "string" && value.trim() && value.length <= 128 && !/[\u0000-\u001f]/.test(value)
+    ? value.trim()
+    : null;
+}
 
 /** Recognize status-bar structure, not a provider/model/tool name whitelist. */
 export function terminalFooterModel(screen) {
@@ -11,6 +17,11 @@ export function terminalFooterModel(screen) {
   const footer = plain.split(/\r?\n/).slice(-8);
   for (let index = footer.length - 1; index >= 0; index--) {
     const line = footer[index];
+    const antigravity = /^\s*(?:[●○◐]\s+)?✦\s+(.+?)(?:\s+\[[^\]]+\](?:\s|$)|\s{2,})/.exec(line);
+    if (antigravity && /\b\d+(?:\.\d+)?%\s*\(\s*\d+(?:\.\d+)?[kKmM]?\s*\/\s*\d+(?:\.\d+)?[kKmM]?\s*\)/.test(line)) {
+      const candidate = validModel(antigravity[1]);
+      if (candidate) return candidate;
+    }
     if (/^\s*[›❯>$#|│●`]/.test(line)) continue;
     const parts = line.split(/[·│]|\s{2,}/).map((part) => part.trim()).filter(Boolean);
     if (line.includes("·") && /\b(?:context|window|weekly|remaining|Main)\b/i.test(line)) {
@@ -28,6 +39,18 @@ export function terminalFooterModel(screen) {
         if (match) return match[1]; // Keep display labels; do not invent API IDs.
       }
     }
+    if (line.includes("\uE0B1")) {
+      const segments = line.split("\uE0B1").map((part) => part.trim()).filter(Boolean);
+      const thinkIndex = segments.findIndex((part) =>
+        /^(?:[\uE000-\uF8FF\u{F0000}-\u{FFFFD}]\s*)*think:\s*(?:off|on|disabled|minimal|low|medium|high|xhigh|max|ultra)$/iu.test(part));
+      const hasContext = segments.some((part) =>
+        /\b\d+(?:\.\d+)?[kKmM]?\s*\/\s*\d+(?:\.\d+)?[kKmM]?\s*\(\s*\d+(?:\.\d+)?%\s*\)/i.test(part));
+      if (thinkIndex > 0 && hasContext) {
+        const stripped = segments[thinkIndex - 1].replace(/^(?:[\uE000-\uF8FF\u{F0000}-\u{FFFFD}]\s*)+/u, "");
+        const candidate = validModel(stripped);
+        if (candidate) return candidate;
+      }
+    }
   }
   return null;
 }
@@ -37,10 +60,9 @@ export function terminalIdentity(terminal) {
   const foreground = terminal.foreground ?? {};
   const args = Array.isArray(foreground.argv) ? foreground.argv : [];
   const toolName = terminal.status?.app ?? foreground.name ?? "unknown";
-  const tool = toolName === "claude-code" ? "claude" : toolName;
+  const tool = toolName === "claude-code" ? "claude" : toolName === "agy" ? "antigravity" : toolName;
   const labels = terminal.labels ?? {};
-  const sessionId = labels["insights.session"] ?? labels["agent.session"] ?? "";
-  const validModel = (value) => typeof value === "string" && value.trim() && value.length <= 128 && !/[\u0000-\u001f]/.test(value) ? value.trim() : null;
+  const sessionId = labels["insights.session"] ?? labels["agent.session"] ?? labels["agent_session"] ?? "";
   let model = validModel(labels["insights.model"]) ?? validModel(labels["agent.model"]);
   let modelEvidence = model ? "explicit-label" : "unknown";
   for (let i = 0; !model && i < args.length; i++) {
@@ -49,6 +71,50 @@ export function terminalIdentity(terminal) {
     if (model) modelEvidence = "launch-argument";
   }
   return { tool, sessionId, model: model ?? "unknown", attribution: sessionId ? "explicit-label" : "unknown", modelEvidence };
+}
+
+async function resolvePiModel(home, cwd, sessionId) {
+  const sessionsRoot = path.join(home, ".pi/agent/sessions");
+  const suffix = `_${sessionId}.jsonl`;
+  const dirs = [];
+  if (typeof cwd === "string" && cwd) {
+    const slug = `--${cwd.replace(/^\/+|\/+$/g, "").replace(/[^a-zA-Z0-9]/g, "-")}--`;
+    dirs.push(path.join(sessionsRoot, slug));
+  }
+  try {
+    for (const entry of await readdir(sessionsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const dir = path.join(sessionsRoot, entry.name);
+      if (!dirs.includes(dir)) dirs.push(dir);
+    }
+  } catch { return null; }
+  for (const dir of dirs) {
+    let entries;
+    try { entries = await readdir(dir); } catch { continue; }
+    const match = entries.find((name) => name.endsWith(suffix));
+    if (!match) continue;
+    let file;
+    try {
+      file = await open(path.join(dir, match), "r");
+      const info = await file.stat();
+      const length = Math.min(info.size, 512 * 1024);
+      const buffer = Buffer.alloc(length);
+      await file.read(buffer, 0, length, info.size - length);
+      let model = null;
+      for (const line of buffer.toString("utf8").split("\n")) {
+        try {
+          const row = JSON.parse(line);
+          if (row.type === "model_change" && typeof row.modelId === "string") model = validModel(row.modelId) ?? model;
+          else if (row.type === "message" && row.message?.role === "assistant" && typeof row.message?.model === "string") {
+            model = validModel(row.message.model) ?? model;
+          }
+        } catch { /* First line may be partial. */ }
+      }
+      if (model) return model;
+    } catch { /* Unreadable transcript. */ }
+    finally { await file?.close(); }
+  }
+  return null;
 }
 
 export async function resolveSession(terminal, home = os.homedir()) {
@@ -65,9 +131,12 @@ export async function resolveSession(terminal, home = os.homedir()) {
     } catch { /* No exact current-session metadata. */ }
   }
   if (!sessionId) {
-    for (let i = 0; i < args.length - 1; i++) {
-      if (["resume", "--resume", "--session-id"].includes(args[i]) && /^[a-f0-9-]{32,36}$/i.test(args[i + 1])) {
-        sessionId = args[i + 1]; attribution = "launch-argument"; break;
+    for (let i = 0; i < args.length; i++) {
+      const value = i < args.length - 1 && ["resume", "--resume", "--session-id", "--conversation"].includes(args[i])
+        ? args[i + 1]
+        : args[i]?.startsWith("--conversation=") ? args[i].slice(15) : null;
+      if (typeof value === "string" && /^[a-f0-9-]{32,36}$/i.test(value)) {
+        sessionId = value; attribution = "launch-argument"; break;
       }
     }
   }
@@ -92,6 +161,10 @@ export async function resolveSession(terminal, home = os.homedir()) {
       }
     } catch { /* Exact transcript unavailable. */ }
     finally { await file?.close(); }
+  }
+  if (tool === "pi" && sessionId && modelEvidence !== "explicit-label") {
+    const piModel = await resolvePiModel(home, foreground.cwd, sessionId);
+    if (piModel) { model = piModel; modelEvidence = "session-record"; }
   }
   return { tool, sessionId: sessionId ?? "", model: model ?? "unknown", attribution, modelEvidence };
 }

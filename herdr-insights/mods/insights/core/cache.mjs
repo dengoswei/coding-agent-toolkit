@@ -41,7 +41,7 @@ function sameFingerprint(left, right) {
 
 export async function writePresentationCache(
   storePath,
-  { savedAt, store, rows, fingerprint },
+  { savedAt, store, rows, removed, fingerprint },
 ) {
   if (!validFingerprint(fingerprint)) {
     throw new Error("presentation cache requires the committed store fingerprint");
@@ -55,6 +55,7 @@ export async function writePresentationCache(
     generation: Number.isInteger(store?.generation) ? store.generation : 0,
     config: store?.config ?? {},
     rows: Array.isArray(rows) ? rows : [],
+    ...(Array.isArray(removed) && removed.length ? { removed } : {}),
     scan,
     storeFingerprint: fingerprint,
   };
@@ -68,6 +69,7 @@ function validCache(value) {
       && value.version === CACHE_VERSION
       && isPlainObject(value.config)
       && Array.isArray(value.rows)
+      && (value.removed === undefined || (Array.isArray(value.removed) && value.removed.every((key) => typeof key === "string")))
       && isPlainObject(value.scan)
       && (value.lastScanAt === null || typeof value.lastScanAt === "string")
       && (value.lastCompletedScanAt === null || typeof value.lastCompletedScanAt === "string")

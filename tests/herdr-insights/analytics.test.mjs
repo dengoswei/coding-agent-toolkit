@@ -14,6 +14,7 @@ const {
   availableYears,
   buildHeatmap,
   buildModelSeries,
+  compactDashboard,
   compareChange,
   createDashboardCache,
   dayKey,
@@ -392,7 +393,7 @@ test("chart follows the same calendar range as the selected model-usage period",
     row({ day: "2026-11-05", tokens: { input: 13 } }),
     row({ day: "2025-06-12", tokens: { input: 17 } }),
   ] });
-  for (const [period, unit, total] of [["week", "day", 13], ["month", "day", 13], ["year", "month", 31]]) {
+  for (const [period, unit, total] of [["week", "day", 13], ["month", "day", 24], ["year", "month", 31]]) {
     const derived = deriveDashboard(value, { today: "2026-11-06", period });
     assert.equal(derived.modelSeries.windowTotal, total);
     assert.equal(derived.modelSeries.windowTotal, derived.totals.total);
@@ -403,6 +404,62 @@ test("chart follows the same calendar range as the selected model-usage period",
   assert.equal(past.modelSeries.weeks.length, 12);
   assert.equal(past.modelSeries.windowTotal, 17);
   assert.deepEqual(past.modelSeries.range, { start: "2025-01-01", end: "2025-12-31" });
+});
+
+test("model usage always covers seven local days, including Sunday and calendar boundaries", () => {
+  // Tests run in America/New_York: these include both DST transitions.
+  for (const [today, start, previousStart, previousEnd] of [
+    ["2026-11-15", "2026-11-09", "2026-11-02", "2026-11-08"],
+    ["2026-11-16", "2026-11-10", "2026-11-03", "2026-11-09"],
+    ["2027-01-03", "2026-12-28", "2026-12-21", "2026-12-27"],
+    ["2024-03-12", "2024-03-06", "2024-02-28", "2024-03-05"],
+    ["2024-11-05", "2024-10-30", "2024-10-23", "2024-10-29"],
+  ]) {
+    for (const weekStartsOn of [0, 1]) {
+      const rows = [
+        row({ day: previousStart, tokens: { input: 5 } }),
+        row({ day: previousEnd, tokens: { input: 5 } }),
+        row({ day: start, tokens: { input: 10, cacheRead: 30 } }),
+        row({ day: today, tokens: { input: 20 } }),
+        row({ day: addDays(today, 1), tokens: { input: 1000 } }),
+        row({ day: today, model: "filtered-out", tokens: { input: 2000 } }),
+      ];
+      for (const includeCache of [true, false]) {
+        const result = deriveDashboard(snapshot({ rows, config: { weekStartsOn, includeCache } }), {
+          today, period: "week", filters: { model: "gpt-test" },
+        });
+        assert.equal(result.range.start, start);
+        assert.equal(result.range.end, today);
+        assert.deepEqual(result.range.previous, { start: previousStart, end: previousEnd });
+        assert.match(result.range.label, /^Last 7 days/);
+        const buckets = result.modelSeries.weeks;
+        assert.deepEqual(buckets.map((bucket) => bucket.start), Array.from({ length: 7 }, (_, i) => addDays(start, i)));
+        assert.deepEqual(buckets.map((bucket) => bucket.total), [includeCache ? 40 : 10, 0, 0, 0, 0, 0, 20]);
+        assert.equal(result.totals.total, includeCache ? 60 : 30);
+        assert.equal(result.modelSeries.windowTotal, result.totals.total);
+        assert.equal(result.leaders.entries[0].tokens, result.totals.total);
+        assert.equal(result.leaders.entries[0].previous, 10);
+      }
+    }
+  }
+  const empty = deriveDashboard(snapshot({ rows: [] }), { period: "week", today: "2026-11-15" });
+  assert.equal(empty.modelSeries.weeks.length, 7);
+  assert.equal(empty.modelSeries.windowTotal, 0);
+  assert.equal(periodRange("week", { today: "2027-01-03", rollingWeek: true }).label,
+    "Last 7 days · Dec 28, 2026 – Jan 3, 2027");
+});
+
+test("on the first of a month model usage compares two full 30-day windows", () => {
+  const result = deriveDashboard(snapshot({ rows: [
+    row({ day: "2026-11-01", tokens: { input: 7 } }),
+    row({ day: "2026-11-02", tokens: { input: 9 } }),
+    row({ day: "2026-12-01", tokens: { input: 11 } }),
+  ] }), { period: "month", today: "2026-12-01" });
+  assert.equal(result.range.label, "Last 30 days · Nov 2 – Dec 1");
+  assert.deepEqual(result.range.previous, { start: "2026-10-03", end: "2026-11-01" });
+  assert.equal(result.modelSeries.weeks.length, 30);
+  assert.equal(result.modelSeries.windowTotal, 20);
+  assert.equal(result.leaders.entries[0].previous, 7);
 });
 
 test("compact values cover billions and exact values keep every digit", () => {
@@ -449,7 +506,7 @@ test("config and year helpers are defensive", () => {
   assert.deepEqual(availableYears([row({ day: "2023-01-01" }), row({ day: "2024-01-01" })], "2025-01-01"), [2025, 2024, 2023]);
 
   const defaults = normalizeConfig({});
-  assert.deepEqual(defaults.sources.map((source) => source.adapter), ["pi", "codex", "opencode", "claude", "antigravity"]);
+  assert.deepEqual(defaults.sources.map((source) => source.adapter), ["pi", "codex", "opencode", "claude", "antigravity", "gemini"]);
   assert.equal(defaults.sources.some((source) => source.adapter === "claude"), true);
   assert.deepEqual(normalizeConfig({ sources: [] }).sources, [], "an explicit empty source list is preserved");
   const claude = normalizeConfig({ sources: [{ id: "claude", label: "Claude Code", adapter: "claude", enabled: true, roots: ["~/.claude/projects"] }] });
@@ -535,4 +592,37 @@ test("dashboard cache reuses facet-aware derivation until snapshot or state chan
   cache.invalidate();
   cache.read(value, options);
   assert.equal(calls, 11);
+
+  cache.read(value, { ...options, leadersExpanded: true });
+  assert.equal(calls, 12);
+});
+
+test("Model Usage supports expand-all beyond top 10 and reports hidden counts", () => {
+  const rows = Array.from({ length: 15 }, (_, index) => row({
+    day: "2026-12-16",
+    session: `s-${index}`,
+    model: `model-${String(index + 1).padStart(2, "0")}`,
+    tokens: { input: (15 - index) * 10, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }));
+  const collapsed = compactDashboard(deriveDashboard({ version: 1, config: {}, rows }, {
+    today: "2026-12-17",
+    period: "week",
+  }));
+  assert.equal(collapsed.leadersExpanded, false);
+  assert.equal(collapsed.leaders.entries.length, 10);
+  assert.equal(collapsed.leaders.totalGroups, 15);
+  assert.equal(collapsed.leaders.hiddenGroups, 5);
+  assert.equal(collapsed.leaders.hiddenTokens, 50 + 40 + 30 + 20 + 10);
+
+  const expanded = compactDashboard(deriveDashboard({ version: 1, config: {}, rows }, {
+    today: "2026-12-17",
+    period: "week",
+    leadersExpanded: true,
+  }));
+  assert.equal(expanded.leadersExpanded, true);
+  assert.equal(expanded.leaders.entries.length, 15);
+  assert.equal(expanded.leaders.hiddenGroups, 0);
+  assert.equal(expanded.leaders.hiddenTokens, 0);
+  assert.equal(expanded.leaders.entries[12].name, "model-13");
+  assert.equal(expanded.leaders.entries[12].rank, 13);
 });

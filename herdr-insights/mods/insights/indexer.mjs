@@ -22,6 +22,7 @@ import { progressWriter } from "./core/progress.mjs";
 import { scanSources } from "./core/scan.mjs";
 import {
   emptyScanState,
+  enrichSourceStats,
   ensureStoreMeta,
   loadStore,
   saveStore,
@@ -106,15 +107,21 @@ async function waitForClaim(storePath, token) {
   }
 }
 
-function scanViewUpdate(store, state, { status = "running" } = {}) {
+function scanViewUpdate(store, state, { status = "running", complete = false, nowIso = new Date().toISOString() } = {}) {
   const scan = store.scan;
   scan.status = status;
   scan.generation = storeGeneration(store);
-  scan.updatedAt = new Date().toISOString();
+  scan.updatedAt = nowIso;
   scan.processed = Number.isInteger(state?.processed) ? state.processed : scan.processed;
   scan.total = Number.isInteger(state?.total) ? state.total : scan.total;
   if (state?.stats) scan.stats = state.stats;
-  if (state?.sourceStats) scan.sourceStats = state.sourceStats;
+  if (state?.sourceStats) {
+    scan.sourceStats = enrichSourceStats(store, state.sourceStats, {
+      complete,
+      nowIso,
+      previous: scan.sourceStats,
+    });
+  }
   if (Array.isArray(state?.warnings)) scan.warnings = state.warnings;
   scan.currentFile = state?.file ?? null;
   return scan;
@@ -271,6 +278,8 @@ export async function runIndexer(argv) {
       const finishedIso = new Date().toISOString();
       scanViewUpdate(store, scanned, {
         status: scanned.complete ? "complete" : "partial",
+        complete: Boolean(scanned.complete && !scanned.abortedFile),
+        nowIso: finishedIso,
       });
       store.scan.currentFile = null;
       store.scan.workerPid = null;

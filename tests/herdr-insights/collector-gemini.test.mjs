@@ -1,0 +1,21 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+const collector = new URL('../../herdr-insights/mods/insights/collector.mjs', import.meta.url);
+test('Gemini JSON and JSONL persist across processes, skip unchanged files and recover interrupted rewrites', async t => {
+ const home = await mkdtemp(path.join(os.tmpdir(), 'insights-gemini-')); t.after(()=>rm(home,{recursive:true,force:true}));
+ const dir = path.join(home,'.gemini/tmp/project/chats'); await mkdir(dir,{recursive:true});
+ const file = path.join(dir,'session-one.json'); const store=path.join(home,'store.json');
+ const message = {id:'m1',type:'gemini',timestamp:'2026-11-14T08:00:00Z',model:'gemini-test',content:'PRIVATE',tokens:{input:100,output:20,cached:30,thoughts:5,tool:0,total:125}};
+ const record={sessionId:'one',projectHash:'project',messages:[message]}; await writeFile(file,JSON.stringify(record,null,2));
+ const run=()=>JSON.parse(execFileSync(process.execPath,[collector.pathname,'snapshot','--store',store,'--home',home],{encoding:'utf8'}));
+ const a=run(); const row=a.rows.find(r=>r.harness==='gemini'); assert.deepEqual(row.tokens,{input:70,output:25,cacheRead:30,cacheWrite:0,reasoning:5,total:125});
+ const b=run(); assert.deepEqual(b.rows,a.rows); assert.equal(b.stats.filesRead,0);
+ await writeFile(file,'{"sessionId":'); const broken=run(); assert.deepEqual(broken.rows,a.rows);
+ record.messages.push({...message,id:'m2'}); await writeFile(file,JSON.stringify(record)); const c=run(); assert.equal(c.rows.reduce((n,r)=>n+r.tokens.total,0),250);
+ await writeFile(path.join(dir,'session-two.jsonl'),JSON.stringify({sessionId:'two',projectHash:'project'})+'\n'+JSON.stringify(message)+'\n'+JSON.stringify(message)+'\n');
+ const d=run(); assert.equal(d.rows.reduce((n,r)=>n+r.tokens.total,0),375); assert.equal((await readFile(store,'utf8')).includes('PRIVATE'),false);
+});

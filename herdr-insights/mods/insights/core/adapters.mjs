@@ -1076,6 +1076,7 @@ export const ADAPTER_PARSERS = {
   pi: parsePi,
   claude: parseClaude,
   codex: parseCodex,
+  gemini: parseGemini,
   antigravity: parseAntigravity,
   custom: parseCustom,
 };
@@ -1089,3 +1090,23 @@ export function parseAdapterRecord(adapter, record, ctx) {
 // Keep lint honest about the public helpers that tests may import.
 export { metaFor, piMainSession, claudeSession, codexSession, resolveField };
 export { hashKey };
+
+// Gemini records include cached prompt tokens in input and exclude thoughts from output.
+function parseGemini(record, ctx) {
+  if (!isPlainObject(record)) return;
+  if (typeof record.sessionId === "string") ctx.state.geminiSession = record.sessionId;
+  if (typeof record.projectHash === "string") ctx.state.geminiProject = record.projectHash;
+  if (Array.isArray(record.messages)) { for (const m of record.messages) parseGemini(m, ctx); return; }
+  if (isPlainObject(record.$set)) { parseGemini(record.$set, ctx); return; }
+  if (record.type !== "gemini" || !isPlainObject(record.tokens) || typeof record.id !== "string") return;
+  const timestamp = parseTimestamp(record.timestamp);
+  if (timestamp === null) { ctx.warn("Gemini message has no timestamp; skipped"); return; }
+  const t = record.tokens;
+  if (![t.input, t.output, t.cached, t.thoughts ?? 0, t.tool ?? 0].every(v => Number.isSafeInteger(v) && v >= 0) || t.cached > t.input) {
+    ctx.warn("Invalid Gemini token counts; skipped"); return;
+  }
+  const tokens = normalizeTokens({ input: t.input - t.cached + (t.tool ?? 0), output: t.output + (t.thoughts ?? 0), cacheRead: t.cached, reasoning: t.thoughts ?? 0 });
+  if (!tokens.nonzero) return;
+  const session = ctx.state.geminiSession ?? ctx.file.path;
+  ctx.addUsage(metaFor("gemini", "gemini:" + session, timestamp, ctx.state.geminiProject, "google", record.model), tokens, makeDedupKey("gemini", session, record.id));
+}

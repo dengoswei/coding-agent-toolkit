@@ -22,6 +22,7 @@ const SCAN_STATUSES = new Set([
   "running",
   "partial",
   "complete",
+  "degraded",
   "failed",
   "reconfiguring",
 ]);
@@ -66,7 +67,11 @@ export function ensureStoreMeta(store) {
   if (!Number.isInteger(scan.processed) || scan.processed < 0) scan.processed = 0;
   if (!Number.isInteger(scan.total) || scan.total < 0) scan.total = 0;
   if (scan.pendingFile !== null && !isPlainObject(scan.pendingFile)) scan.pendingFile = null;
+  if (scan.deferredFiles !== undefined && !isPlainObject(scan.deferredFiles)) delete scan.deferredFiles;
   if (!Number.isInteger(scan.workerPid) || scan.workerPid <= 0) scan.workerPid = null;
+  if (store.invalidated !== undefined && (!Array.isArray(store.invalidated) || !store.invalidated.every((key) => typeof key === "string"))) {
+    delete store.invalidated;
+  }
   return store;
 }
 
@@ -106,6 +111,7 @@ export function prepareStore(store) {
     writable: true,
     configurable: true,
   });
+  delete store._invalidatedSet;
   return store;
 }
 
@@ -185,6 +191,7 @@ export function beginStoreTransaction(store, { fileId } = {}) {
     savedFiles: new Map(),
     savedDedup: new Map(),
     savedTasks: new Map(),
+    savedInvalidated: undefined,
     createdFileKeys: new Set(),
     createdFileIds: new Set(),
     deletedFiles: new Map(),
@@ -224,6 +231,12 @@ export function beginStoreTransaction(store, { fileId } = {}) {
       if (tx.savedTasks.has(key)) return;
       const value = Object.hasOwn(store.tasks, key) ? store.tasks[key] : TX_MISSING;
       tx.savedTasks.set(key, value === TX_MISSING ? TX_MISSING : cloneRecord(value, TASK_AUX_INDEX));
+    },
+    touchInvalidated() {
+      if (tx.savedInvalidated !== undefined) return;
+      tx.savedInvalidated = Object.hasOwn(store, "invalidated")
+        ? (Array.isArray(store.invalidated) ? [...store.invalidated] : store.invalidated)
+        : TX_MISSING;
     },
     deleteFileEntry(key, entry) {
       tx.trackFile(entry);
@@ -283,6 +296,11 @@ export function rollbackStoreTransaction(tx) {
     if (value === TX_MISSING) delete store.tasks[key];
     else store.tasks[key] = value;
   }
+  if (tx.savedInvalidated !== undefined) {
+    if (tx.savedInvalidated === TX_MISSING) delete store.invalidated;
+    else store.invalidated = tx.savedInvalidated;
+    delete store._invalidatedSet;
+  }
   for (const key of tx.createdFileKeys) {
     const entry = store.files[key];
     if (entry && tx.createdFileIds.has(entry.id)) {
@@ -320,6 +338,7 @@ export function deleteFileEntry(store, key) {
   const entry = store.files[key];
   if (!entry) return null;
   store._tx?.deleteFileEntry(key, entry);
+  for (const row of entry.rows ?? []) recordInvalidatedBucket(store, rowKey(row));
   removeOwnedMetadata(store, entry.id);
   delete store.files[key];
   if (store._byId) store._byId.delete(entry.id);
@@ -354,6 +373,7 @@ export function removeOwnedMetadata(store, fileId) {
 
 export function resetFileEntry(store, entry) {
   store._tx?.trackFile(entry);
+  for (const row of entry.rows ?? []) recordInvalidatedBucket(store, rowKey(row));
   removeOwnedMetadata(store, entry.id);
   entry.offset = 0;
   entry.lineNo = 0;
@@ -366,6 +386,9 @@ export function resetFileEntry(store, entry) {
 
 export function clearCollectedData(store) {
   if (store._tx) throw new Error("cannot clear collected data inside a transaction");
+  for (const entry of Object.values(store.files ?? {})) {
+    for (const row of entry?.rows ?? []) recordInvalidatedBucket(store, rowKey(row));
+  }
   store.files = {};
   store.dedup = {};
   store.tasks = {};
@@ -427,6 +450,68 @@ function addRowTokens(row, tokens) {
 const TOKEN_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "reasoning"];
 const DEDUP_AUX_INDEX = 7;
 const TASK_AUX_INDEX = 5;
+const MAX_INVALIDATED_BUCKETS = 50_000;
+
+function recordInvalidatedBucket(store, key) {
+  if (!store || typeof key !== "string" || !key) return;
+  store._tx?.touchInvalidated();
+  let set = store._invalidatedSet;
+  if (!set) {
+    set = new Set(Array.isArray(store.invalidated) ? store.invalidated : []);
+    Object.defineProperty(store, "_invalidatedSet", {
+      value: set, enumerable: false, writable: true, configurable: true,
+    });
+  }
+  if (set.has(key)) return;
+  if (!Array.isArray(store.invalidated)) store.invalidated = [...set];
+  store.invalidated.push(key);
+  set.add(key);
+  if (store.invalidated.length > MAX_INVALIDATED_BUCKETS) {
+    store.invalidated = store.invalidated.slice(store.invalidated.length - MAX_INVALIDATED_BUCKETS);
+    Object.defineProperty(store, "_invalidatedSet", {
+      value: new Set(store.invalidated), enumerable: false, writable: true, configurable: true,
+    });
+  }
+}
+
+export function invalidatedBuckets(store, activeRows = null) {
+  if (!Array.isArray(store?.invalidated) || store.invalidated.length === 0) return [];
+  const active = new Set((activeRows ?? snapshotRows(store)).map(rowKey));
+  return store.invalidated.filter((key) => typeof key === "string" && !active.has(key));
+}
+
+export function sourceCoverages(store) {
+  const bounds = new Map();
+  for (const entry of Object.values(store?.files ?? {})) {
+    if (!entry?.sourceId) continue;
+    for (const row of entry.rows ?? []) {
+      const day = row?.day;
+      if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+      const current = bounds.get(entry.sourceId);
+      if (!current) bounds.set(entry.sourceId, { min: day, max: day });
+      else {
+        if (day < current.min) current.min = day;
+        if (day > current.max) current.max = day;
+      }
+    }
+  }
+  const out = {};
+  for (const [sourceId, { min, max }] of bounds) out[sourceId] = `${min} – ${max}`;
+  return out;
+}
+
+export function enrichSourceStats(store, sourceStats, { complete = false, nowIso = null, previous = null } = {}) {
+  if (!isPlainObject(sourceStats)) return sourceStats;
+  const coverages = sourceCoverages(store);
+  for (const [sourceId, entry] of Object.entries(sourceStats)) {
+    if (!isPlainObject(entry)) continue;
+    if (coverages[sourceId]) entry.coverage = coverages[sourceId];
+    else if (previous?.[sourceId]?.coverage) entry.coverage = previous[sourceId].coverage;
+    const synced = complete && (entry.status === "ok" || entry.status === "empty") ? nowIso : null;
+    entry.syncedAt = synced ?? previous?.[sourceId]?.syncedAt ?? entry.syncedAt ?? null;
+  }
+  return sourceStats;
+}
 
 function rowMeta(row) {
   return {
@@ -471,6 +556,7 @@ function refreshConcreteProvider(owner, row, entry, meta) {
   ) {
     return false;
   }
+  recordInvalidatedBucket(owner._store, rowKey(row));
   row.provider = meta.provider;
   // The row's bucket key changed. Rebuild the transient index lazily rather
   // than trying to merge another row that may already occupy the new bucket.
@@ -982,8 +1068,10 @@ export async function saveStore(
   // failure here must not fail the commit; prepare falls back to the store.
   try {
     const fingerprint = await storeRevisionFingerprint(storePath);
+    const rows = snapshotRows(store);
+    const removed = invalidatedBuckets(store, rows);
     await writePresentationCache(storePath, {
-      savedAt, store, rows: snapshotRows(store), fingerprint,
+      savedAt, store, rows, removed, fingerprint,
     });
   } catch { /* the cache is an optional read accelerator */ }
   return savedAt;

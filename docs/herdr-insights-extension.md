@@ -27,17 +27,31 @@ must already be available in that machine's login environment.
 
 The collector incrementally reads the existing Pi, Codex, Claude Code, OpenCode,
 and Antigravity sources. Its store remains on that machine. Only allowlisted
-usage aggregates and continuation metadata cross the existing Herdr connection;
-transcripts, prompts, credentials, parser state, and evidence folders are excluded.
+usage aggregates, continuation metadata, and scan error counts by source cross
+the existing Herdr connection. Transcripts, prompts, credentials, parser state,
+and scan diagnostics with file paths stay on the machine.
 Foreground slices use an eight-second scan budget. At most two machines are
-updated concurrently, with a total per-machine request deadline. Incomplete
-scans continue on subsequent refreshes. Existing upstream behavior may use a
-managed worker for giant compressed archives.
+updated concurrently, with a total per-machine request deadline. The next
+remote refresh gives an interrupted file its own scan slice. After a second
+timeout, the collector defers that file for at least one minute and retries it
+after ordinary files. The model usage section shows incomplete coverage while
+files are deferred or a source reports scan errors. The local collector can
+still use a managed worker for giant compressed archives.
 
 Local `fleet.json` retains accepted snapshots and events by stable Herdr machine
 identity. Repeated exports replace matching buckets rather than adding them.
 Missing buckets, offline/removed machines, and renamed hosts retain history.
 The dashboard shows last successful sync and scan completion separately.
+Remote data remains attached to the stable Herdr machine ID and is displayed
+under its connection name. Writer state is isolated by runtime instance
+(hostname, Linux boot ID and PID namespace), so replacing a Devbox does not
+reuse or reclaim its predecessor's lock. A new instance seeds usage and file
+offsets from the newest committed store, without copying locks, fences or
+worker claims; legacy stores remain untouched. Local retained snapshots keep
+history across instance changes. The displayed Data time comes from an
+error-free complete scan or a scan that committed newly read files. Saving
+retry metadata and downloading a snapshot leave the Data time alone. Data older
+than ten minutes is marked stale even when the connection succeeds.
 The Data scope selector distinguishes All data, All machines, individual
 machines, and Cursor account billing. All machines excludes account-level usage.
 Selection scopes lifetime metrics, the heatmap, feedback, and usage.
@@ -54,8 +68,12 @@ event-level identity across hosts.
 The read-only Cursor SQLite billing cache provides daily model totals. Accepted
 account history is retained in `cursor-account.json` as caches rotate. If a usable
 local login is available, the official Cursor account CSV export is refreshed
-with a ten-second timeout. Login values are neither logged nor persisted by this
-extension. Failed authentication/export retains previous data and reports stale
+for the previous 30 local calendar days and today with a ten-second timeout.
+If that request fails, Insights tries the first connected Herdr collector with
+a deployed runtime. The collector checks a hash of the account ID against its
+Cursor CLI login before requesting the same export. Only daily model totals
+return to the Mac. Each exported day replaces the corresponding cached day.
+Login values are neither logged nor persisted by this extension. Failed authentication/export retains previous data and reports stale
 coverage. No sign-in or Keychain change is performed.
 
 Cursor billing data is **account-wide**, so its scope is shown separately as
@@ -152,3 +170,27 @@ ESLint, package checks, and 10,000-row native dashboard/menu/settings checks
 passed. The full suite had 253 passes, 3 skips, and 2 Antigravity worker-interrupt
 failures; the same failure class reproduces in the unmodified upstream checkout.
 No Antigravity collector implementation was changed by this extension.
+
+## Google usage and restart persistence
+
+Gemini CLI sessions under `~/.gemini/tmp/*/chats/session-*.json` and `.jsonl`
+are supported. Cached tokens are separated from prompt input; thinking tokens
+are included in output and also exposed as its reasoning subset. Legacy
+`logs.json` files contain no supported token accounting and are not estimated.
+The schema follows Google's `chatRecordingTypes.ts` and `chatRecordingService.ts`:
+https://github.com/google-gemini/gemini-cli/tree/main/packages/core/src/services
+
+Antigravity discovery includes desktop `~/.gemini/antigravity/`, IDE
+`~/.gemini/antigravity-ide/`, and CLI `~/.gemini/antigravity-cli/` conversation
+and brain directories. SQLite generation metadata and compact transcripts are
+supported; legacy standalone `.pb` conversations are not decoded. Existing
+custom source settings remain explicit: enable the source and add the desired
+roots in Settings when upgrading.
+
+The persistent `data/insights/insights.json` stores accepted aggregates, file
+fingerprints, offsets, and deduplication state. Reopening a pane starts a refresh
+and may show scanning before its first presentation returns. This alone does
+not mean history was lost: `stats.unchangedFiles`, `stats.filesRead`, and
+`stats.bytesRead` distinguish discovery from actual rereads. Fleet refreshes
+also contribute to the first-load delay. Restarting Herdr does not request a
+rebuild. The presentation cache is derived and may be recreated safely.

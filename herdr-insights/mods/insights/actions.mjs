@@ -5,6 +5,12 @@ import { execute } from "./core/fleet.mjs";
 import { terminalFooterModel, terminalIdentity, resolveSession } from "./core/session.mjs";
 import { fileURLToPath } from "node:url";
 
+function sameModelName(a, b) {
+  const normalize = (value) => String(value ?? "").toLowerCase().replace(/[^a-z0-9.]+/g, "");
+  const left = normalize(a);
+  return Boolean(left) && left === normalize(b);
+}
+
 export async function captureScream(directory, request, { runner = execute, resolver = resolveSession } = {}) {
   if (typeof request.terminal !== "string" || !request.terminal) throw new Error("Focus an agent terminal before recording a Scream");
   const terminal = JSON.parse(await runner("hc", ["get", request.terminal], { timeout: 3000 }));
@@ -33,8 +39,11 @@ export async function captureScream(directory, request, { runner = execute, reso
     }
   } else info = await resolver(terminal);
   if (identity.modelEvidence === "explicit-label") info = { ...info, model: identity.model, modelEvidence: identity.modelEvidence };
-  else if (displayedModel) info = { ...info, model: displayedModel, modelEvidence: "terminal-footer" };
-  else if ((!info.model || info.model === "unknown") && identity.model !== "unknown") info = { ...info, model: identity.model, modelEvidence: identity.modelEvidence };
+  else if (displayedModel && !(info.modelEvidence === "session-record" && info.model && info.model !== "unknown" && sameModelName(info.model, displayedModel))) {
+    info = { ...info, model: displayedModel, modelEvidence: "terminal-footer" };
+  } else if ((!info.model || info.model === "unknown") && identity.model !== "unknown") {
+    info = { ...info, model: identity.model, modelEvidence: identity.modelEvidence };
+  }
   const current = JSON.parse(await runner("hc", ["get", request.terminal], { timeout: 3000 }));
   if (current.foreground?.pid !== terminal.foreground?.pid) info = { tool: "unknown", sessionId: "", model: "unknown", attribution: "process-changed" };
   const event = await appendEvent(directory, { type: "scream", at: request.at, machine: machineId, terminal: request.terminal, ...info });

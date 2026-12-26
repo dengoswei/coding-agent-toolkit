@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { open, readdir, realpath, stat } from "node:fs/promises";
+import { open, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -34,6 +34,7 @@ const MAX_WARNINGS = 50;
 const MAX_TRAVERSAL_ENTRIES = 250_000;
 const PARSER_VERSIONS = { pi: 3, codex: 5, claude: 2, antigravity: 2 };
 const PROGRESS_CHUNK_INTERVAL = 64;
+const REMOTE_FILE_RETRY_MS = 60_000;
 
 export class ScanStopError extends Error {
   constructor(reason) {
@@ -68,7 +69,10 @@ function warningSink(warnings, stats, sourceState) {
   return {
     warn(message, sourceId) {
       stats.errors += 1;
-      if (sourceId && sourceState?.[sourceId]) sourceState[sourceId].errors += 1;
+      if (sourceId && sourceState?.[sourceId]) {
+        sourceState[sourceId].errors += 1;
+        sourceState[sourceId].lastError ??= message;
+      }
       if (warnings.length < MAX_WARNINGS) warnings.push(message);
       else hidden += 1;
     },
@@ -85,6 +89,7 @@ function warningSink(warnings, stats, sourceState) {
 }
 
 function isEligible(adapter, filePath) {
+  if (adapter === "gemini") return path.basename(path.dirname(filePath)) === "chats" && /^session-.*\.jsonl?$/.test(path.basename(filePath));
   // Exclude full logs and artifacts; only the canonical compact export is a fallback.
   if (adapter === "antigravity") {
     if (filePath.endsWith(".db")) return path.basename(path.dirname(filePath)) === "conversations";
@@ -116,16 +121,24 @@ async function walkRoot(root, adapter) {
     return { files: [], sortBase: root, fatal: error };
   }
 
+  // The brain tree also holds uploads, scratch work and per-step artifacts.
+  // Only <conversation>/.system_generated/logs/transcript.jsonl is a source.
+  const brain = adapter === "antigravity" && path.basename(root) === "brain";
   const stack = [canonical];
   while (stack.length > 0) {
     const dir = stack.pop();
     let entries;
+    const depth = brain && dir !== canonical ? path.relative(canonical, dir).split(path.sep).length : 0;
     try {
       entries = await readdir(dir, { withFileTypes: true });
     } catch (error) {
       if (error?.code === "ENOENT") continue;
       fatal = fatal ?? error;
       continue;
+    }
+    if (brain && depth) {
+      const target = [null, ".system_generated", "logs", "transcript.jsonl"][depth];
+      entries = entries.filter(entry => entry.name === target && (depth === 3 ? !entry.isDirectory() : entry.isDirectory()));
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
@@ -618,6 +631,16 @@ async function scanPlainFile(
 ) {
   const adapter = source.adapter;
   const start = entry.offset;
+  if (adapter === "gemini" && filePath.endsWith(".json")) {
+    if (fileStat.size > 64 * 1024 * 1024) throw new Error("Gemini session exceeds 64 MiB limit");
+    const record = JSON.parse(await readFile(filePath, "utf8"));
+    if (!Array.isArray(record.messages) || typeof record.sessionId !== "string") throw new Error("Invalid Gemini session");
+    resetFileEntry(store, entry);
+    parseAdapterRecord("gemini", record, lineContext(store, entry, source, sink));
+    entry.offset = fileStat.size;
+    stats.bytesRead += fileStat.size; stats.filesRead += 1;
+    return { dirty: true, pending: false };
+  }
 
   if (fileStat.size <= start) {
     if (entry.state.scanPending) {
@@ -1041,6 +1064,9 @@ async function scanOneFile(store, source, filePath, sink, stats, options = {}) {
     && existing.size === fileStat.size
     && existing.mtimeMs === fileStat.mtimeMs
   ) {
+    if (options.reportRetainedErrors && existing.state.zstdError) {
+      sourceSink.warn(`${source.adapter} ${filePath}: zstd file could not be decompressed.`);
+    }
     stats.unchangedFiles += 1;
     return { dirty: false, aborted: false };
   }
@@ -1224,6 +1250,8 @@ export async function scanSources(store, {
   shouldStop,
   now,
   streamDelayMs,
+  priorityFile,
+  deferredFiles,
   mode = "foreground",
 } = {}) {
   const warnings = [];
@@ -1245,10 +1273,35 @@ export async function scanSources(store, {
       filesRead: 0,
       bytesRead: 0,
       errors: 0,
+      lastError: null,
     };
   }
   const sink = warningSink(warnings, stats, sourceState);
   const discovered = await discoverFiles(store.config, home, sink, sourceState);
+  const scanNow = now ?? Date.now;
+  const nextDeferred = deferredFiles ? {} : null;
+  let ready = discovered;
+  if (nextDeferred) {
+    ready = [];
+    const retries = [];
+    const started = scanNow();
+    for (const found of discovered) {
+      const key = fileKey(found.source.id, found.file);
+      const retryAt = deferredFiles[key];
+      if (Number.isFinite(retryAt)) {
+        nextDeferred[key] = retryAt;
+        if (retryAt <= started) retries.push(found);
+      } else {
+        ready.push(found);
+      }
+    }
+    // Let ordinary files commit before any retries that can consume a slice.
+    ready = ready.concat(retries);
+  }
+  if (priorityFile) {
+    const index = ready.findIndex(({ source, file }) => source.id === priorityFile.sourceId && file === priorityFile.path);
+    if (index > 0) ready.unshift(...ready.splice(index, 1));
+  }
   const antigravityFiles = new Map();
   for (const [key, entry] of Object.entries(store.files)) {
     if (entry.adapter !== "antigravity") continue;
@@ -1261,8 +1314,9 @@ export async function scanSources(store, {
   const options = {
     deadline,
     shouldStop,
-    now: now ?? Date.now,
+    now: scanNow,
     streamDelayMs,
+    reportRetainedErrors: Boolean(nextDeferred),
     onStreamProgress: (progress) => {
       onStreamProgress?.(progress);
     },
@@ -1272,7 +1326,7 @@ export async function scanSources(store, {
   let stopReason = null;
   let abortedFile = null;
 
-  for (const found of discovered) {
+  for (const found of ready) {
     if (stopRequested(options)) {
       stopReason = "stop";
       break;
@@ -1343,6 +1397,12 @@ export async function scanSources(store, {
     dirty = Boolean(result?.dirty) || dirty;
     if (result?.aborted) {
       stopReason = result.reason ?? "budget";
+      const key = fileKey(found.source.id, found.file);
+      const prioritized = priorityFile?.sourceId === found.source.id && priorityFile.path === found.file;
+      if (nextDeferred && stopReason === "budget" && (prioritized || Object.hasOwn(nextDeferred, key))) {
+        nextDeferred[key] = scanNow() + REMOTE_FILE_RETRY_MS;
+        break;
+      }
       abortedFile = result.abortedFile ?? {
         sourceId: found.source.id,
         adapter: found.source.adapter,
@@ -1355,6 +1415,7 @@ export async function scanSources(store, {
       };
       break;
     }
+    if (nextDeferred) delete nextDeferred[fileKey(found.source.id, found.file)];
     if (result?.pending) {
       // Plain JSONL reached a slice boundary inside a file. The accepted
       // complete prefix is committed and its offset resumes next time.
@@ -1385,6 +1446,7 @@ export async function scanSources(store, {
       filesRead: state.filesRead,
       bytesRead: state.bytesRead,
       errors: state.errors,
+      error: state.lastError ?? (status === "missing" ? "Configured roots are not available." : null),
     };
   }
 
@@ -1398,6 +1460,7 @@ export async function scanSources(store, {
     stopped: stopReason !== null,
     stopReason,
     abortedFile,
+    deferredFiles: nextDeferred,
     processed,
     total: discovered.length,
   };

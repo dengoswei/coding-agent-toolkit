@@ -38,10 +38,13 @@ export const DEFAULT_SOURCES = [
     label: "Antigravity",
     adapter: "antigravity",
     enabled: true,
-    roots: ["~/.gemini/antigravity-cli/conversations", "~/.gemini/antigravity-cli/brain"],
+    roots: ["~/.gemini/antigravity/conversations", "~/.gemini/antigravity/brain", "~/.gemini/antigravity-ide/conversations", "~/.gemini/antigravity-ide/brain", "~/.gemini/antigravity-cli/conversations", "~/.gemini/antigravity-cli/brain"],
   },
+  { id: "gemini", label: "Gemini CLI", adapter: "gemini", enabled: true, roots: ["~/.gemini/tmp"] },
 ];
 export const PALETTES = ["blue", "green", "purple"];
+export const DEFAULT_LEADERBOARD_LIMIT = 10;
+export const MAX_LEADERBOARD_LIMIT = 250;
 export const DEFAULT_REFRESH_SECONDS = 60;
 export const MIN_REFRESH_SECONDS = 30;
 export const MAX_REFRESH_SECONDS = 3600;
@@ -492,12 +495,21 @@ export function periodRange(period = "all", options = {}) {
   const currentYear = Number(today.slice(0, 4));
   const selectedYear = Number.isInteger(options.year) ? options.year : currentYear;
 
+  const trailingDays = period === "week" && (options.rollingUsage || options.rollingWeek) ? 7
+    : period === "month" && options.rollingUsage ? 30 : 0;
+  if (trailingDays) {
+    const start = addDays(today, 1 - trailingDays);
+    const dateOptions = { year: start.slice(0, 4) !== today.slice(0, 4) };
+    return {
+      period, start, end: today,
+      previous: { start: addDays(start, -trailingDays), end: addDays(today, -trailingDays) },
+      label: `Last ${trailingDays} days · ${dayLabel(start, dateOptions)} – ${dayLabel(today, dateOptions)}`,
+    };
+  }
   if (period === "week") {
     const start = startOfWeek(today, weekStartsOn);
     return {
-      period: "week",
-      start,
-      end: today,
+      period, start, end: today,
       previous: { start: addDays(start, -7), end: addDays(today, -7) },
       label: `Week of ${dayLabel(start, { year: false })}`,
     };
@@ -713,12 +725,16 @@ export function leaderboard(rows, previousRows, options = {}) {
   entries.sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
   entries.forEach((entry, index) => { entry.rank = index + 1; });
 
-  const limit = options.limit === undefined ? 10 : Math.max(0, Math.floor(Number(options.limit) || 0));
+  const limit = options.limit === undefined ? DEFAULT_LEADERBOARD_LIMIT : Math.max(0, Math.floor(Number(options.limit) || 0));
+  const shown = limit > 0 ? entries.slice(0, limit) : entries;
+  const shownTokens = shown.reduce((sum, entry) => sum + entry.tokens, 0);
   return {
     groupBy,
-    entries: limit > 0 ? entries.slice(0, limit) : entries,
+    entries: shown,
     allEntries: entries,
     totalGroups: entries.length,
+    hiddenGroups: Math.max(0, entries.length - shown.length),
+    hiddenTokens: Math.max(0, totalTokens - shownTokens),
     totalTokens,
     totalSessions: allSessions.size,
     hasPrevious,
@@ -961,6 +977,7 @@ function resolvedDashboardOptions(options = {}, fallbackToday = todayKey()) {
     year: Number.isInteger(options.year) ? options.year : Number(today.slice(0, 4)),
     heatmapMode: HEATMAP_MODES.includes(options.heatmapMode) ? options.heatmapMode : "daily",
     leaderboardGroup: options.leaderboardGroup === "provider" ? "provider" : "model",
+    leadersExpanded: options.leadersExpanded === true,
     selectedDay: isDay(options.selectedDay) ? options.selectedDay : today,
     today,
   };
@@ -1008,10 +1025,13 @@ export function deriveDashboard(snapshot, options = {}) {
   const rows = filterRows(allRows, { machine: filters.machine });
   const years = availableYears(rows, today);
   const includeCache = config.includeCache;
+  const coverageIssues = (snapshot?.machines ?? [])
+    .filter((machine) => machine.coverageIssue && matchesFilters({ machine: machine.id }, { machine: filters.machine }))
+    .map((machine) => `${machine.name}: ${machine.coverageIssue}`);
   // Token usage (metrics, heatmap, day detail) always covers everything;
   // period and facet filters scope only the model usage sections.
   const dimensionRows = filterRows(rows, filters);
-  const range = periodRange(period, { today, weekStartsOn: config.weekStartsOn, year });
+  const range = periodRange(period, { today, weekStartsOn: config.weekStartsOn, year, rollingUsage: true });
   const periodRows = filterRowsByRange(dimensionRows, range);
   const previousRows = range.previous ? filterRowsByRange(dimensionRows, range.previous) : null;
 
@@ -1028,7 +1048,7 @@ export function deriveDashboard(snapshot, options = {}) {
   const leaders = leaderboard(periodRows, previousRows, {
     groupBy: leaderboardGroup,
     includeCache,
-    limit: 10,
+    limit: settings.leadersExpanded ? MAX_LEADERBOARD_LIMIT : DEFAULT_LEADERBOARD_LIMIT,
   });
   const modelSeries = buildModelSeries(dimensionRows, {
     startDay: range.start,
@@ -1080,6 +1100,7 @@ export function deriveDashboard(snapshot, options = {}) {
     year,
     heatmapMode,
     leaderboardGroup,
+    leadersExpanded: settings.leadersExpanded,
     includeCache,
     today,
     dimensionRows,
@@ -1092,6 +1113,7 @@ export function deriveDashboard(snapshot, options = {}) {
     heatmap,
     totals,
     leaders,
+    coverageIssues,
     selectedDay,
     selectedRows,
     selectedTotals,
@@ -1117,6 +1139,7 @@ const DASHBOARD_KEY_FIELDS = [
   "year",
   "heatmapMode",
   "leaderboardGroup",
+  "leadersExpanded",
   "selectedDay",
   "today",
 ];
@@ -1143,6 +1166,7 @@ function dashboardKey(snapshot, options = {}) {
     year: resolved.year,
     heatmapMode: resolved.heatmapMode,
     leaderboardGroup: resolved.leaderboardGroup,
+    leadersExpanded: resolved.leadersExpanded,
     selectedDay: resolved.selectedDay,
     today: resolved.today,
   };
@@ -1179,6 +1203,7 @@ export function compactDashboard(derived) {
     year: derived?.year,
     heatmapMode: derived?.heatmapMode,
     leaderboardGroup: derived?.leaderboardGroup,
+    leadersExpanded: Boolean(derived?.leadersExpanded),
     includeCache: derived?.includeCache,
     today: derived?.today,
     range: derived?.range,
@@ -1192,6 +1217,7 @@ export function compactDashboard(derived) {
     lifetimeTop: derived?.lifetimeTop ?? null,
     selectedRowCount: Array.isArray(derived?.selectedRows) ? derived.selectedRows.length : 0,
     rowCount: Array.isArray(derived?.rows) ? derived.rows.length : 0,
+    coverageIssues: derived?.coverageIssues ?? [],
     facets,
     eventStats: derived?.eventStats ?? null,
     modelSeries: derived?.modelSeries ?? null,
@@ -1209,6 +1235,8 @@ export function compactDashboard(derived) {
       groupBy: leaders.groupBy,
       entries: leaders.entries ?? [],
       totalGroups: leaders.totalGroups ?? 0,
+      hiddenGroups: leaders.hiddenGroups ?? Math.max(0, (leaders.totalGroups ?? 0) - (leaders.entries?.length ?? 0)),
+      hiddenTokens: leaders.hiddenTokens ?? 0,
       totalTokens: leaders.totalTokens ?? 0,
       totalSessions: leaders.totalSessions ?? 0,
       hasPrevious: Boolean(leaders.hasPrevious),
@@ -1225,6 +1253,7 @@ function isDashboard(value) {
     || !object(value.lifetime) || !object(value.peak) || !object(value.streaks)
     || !object(value.selectedTotals) || !object(value.facets)
     || !Number.isInteger(value.rowCount) || value.rowCount < 0) return false;
+  if (value.coverageIssues !== undefined && !arrayOf(value.coverageIssues, (issue) => typeof issue === "string")) return false;
   for (const field of ["provider", "model"]) {
     if (!object(value.facets[field]) || !arrayOf(value.facets[field].stats, object)) return false;
   }

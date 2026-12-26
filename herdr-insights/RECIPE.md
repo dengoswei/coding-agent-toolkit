@@ -19,7 +19,10 @@ Never edit the shipped tabs. Keep unknown session/model fields rather than choos
 the most recent directory match. Week/month/year feedback tables distinguish
 explicit user Screams from acknowledged/issued automatic continuations.
 
-The selected model-usage period also controls its chart: daily week/month buckets,
+Model usage's **Last 7 days** includes today and the preceding six local calendar
+days, with the exact date range shown and the preceding seven days used for
+comparison. The configured week start still controls heatmaps and event tables.
+The selected model-usage period also controls its chart: daily seven-day/month buckets,
 monthly year buckets, and the existing trailing weekly trend for All.
 The remainder describes upstream base behavior; this addendum takes precedence
 for the optional extensions.

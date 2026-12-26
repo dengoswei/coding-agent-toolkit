@@ -51,7 +51,7 @@ const ANTIGRAVITY_SOURCE = Object.freeze({
   adapter: "antigravity",
   enabled: true,
   roots: Object.freeze([
-    "~/.gemini/antigravity-cli/conversations",
+    "~/.gemini/antigravity/conversations", "~/.gemini/antigravity/brain", "~/.gemini/antigravity-ide/conversations", "~/.gemini/antigravity-ide/brain", "~/.gemini/antigravity-cli/conversations",
     "~/.gemini/antigravity-cli/brain",
   ]),
 });
@@ -62,10 +62,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   includeCache: true,
   weekStartsOn: 0,
   refreshSeconds: 60,
-  sources: Object.freeze([PI_SOURCE, CODEX_SOURCE, OPENCODE_SOURCE, CLAUDE_SOURCE, ANTIGRAVITY_SOURCE]),
+  sources: Object.freeze([PI_SOURCE, CODEX_SOURCE, OPENCODE_SOURCE, CLAUDE_SOURCE, ANTIGRAVITY_SOURCE, { id: "gemini", label: "Gemini CLI", adapter: "gemini", enabled: true, roots: ["~/.gemini/tmp"] }]),
 });
 
-export const BUILTIN_ADAPTERS = new Set(["pi", "claude", "codex", "opencode", "antigravity"]);
+export const BUILTIN_ADAPTERS = new Set(["pi", "claude", "codex", "opencode", "antigravity", "gemini"]);
 export const ADAPTERS = new Set([...BUILTIN_ADAPTERS, "custom"]);
 
 const TOP_KEYS = new Set([

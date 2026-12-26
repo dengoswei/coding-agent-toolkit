@@ -17,6 +17,7 @@ import { collectSnapshot, readCommittedSnapshot } from "./collector.mjs";
 import { fleetSnapshots, mergeFleet } from "./core/fleet.mjs";
 import { cursorSnapshot } from "./core/cursor.mjs";
 import { collectNudges, readUserEvents } from "./core/events.mjs";
+import { inspectMachineNetworks, persistMachineNetworks, resetMachineNetwork } from "./core/network.mjs";
 import { readFile } from "node:fs/promises";
 
 function usage() {
@@ -26,6 +27,8 @@ function usage() {
     "  presenter.mjs configure --store <file> --home <dir> --config <json> [--options <json>]",
     "  presenter.mjs prepare --store <file> [--options <json>]",
     "  presenter.mjs status --store <file> [--options <json>]",
+    "  presenter.mjs network --store <file>",
+    "  presenter.mjs reset-network --store <file> --machine <name>",
   ].join("\n");
 }
 
@@ -38,7 +41,7 @@ function parseArgs(argv) {
       options.help = true;
       continue;
     }
-    const match = /^--(store|home|config|options)(?:=(.*))?$/.exec(arg);
+    const match = /^--(store|home|config|options|machine)(?:=(.*))?$/.exec(arg);
     if (!match) throw new Error(`unknown argument ${arg}`);
     const key = match[1];
     let value = match[2];
@@ -124,12 +127,28 @@ function derive(snapshot, options) {
   }
 }
 
+async function withTimeoutFallback(promise, ms, fallbackFn) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Timed out")), ms);
+      }),
+    ]);
+  } catch (error) {
+    return fallbackFn(error);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 export async function run(argv, environment = {}) {
   const { command, options } = parseArgs(argv);
   if (options.help || !command) {
     return { exitCode: 0, stdout: "", stderr: `${usage()}\n` };
   }
-  if (!["snapshot", "configure", "prepare", "status"].includes(command)) {
+  if (!["snapshot", "configure", "prepare", "status", "network", "reset-network"].includes(command)) {
     return { exitCode: 2, stdout: "", stderr: `unknown command ${command}\n${usage()}\n` };
   }
   if (!options.store) {
@@ -138,17 +157,44 @@ export async function run(argv, environment = {}) {
   if (command === "configure" && options.config === undefined) {
     return { exitCode: 2, stdout: "", stderr: "--config is required\n" };
   }
+  if (command === "reset-network" && !options.machine) {
+    return { exitCode: 2, stdout: "", stderr: "--machine is required\n" };
+  }
 
   const storePath = path.resolve(options.store);
   const home = path.resolve(options.home ?? environment.home ?? os.homedir());
+  if (command === "network") {
+    const cached = await fleetSnapshots(storePath, { refresh: false });
+    const result = await inspectMachineNetworks(cached.machines);
+    await persistMachineNetworks(storePath, result.machines);
+    return {
+      exitCode: 0,
+      stdout: `${JSON.stringify({ version: 1, kind: "insights-network", ...result })}\n`,
+      stderr: "",
+    };
+  }
+  if (command === "reset-network") {
+    const result = await resetMachineNetwork(storePath, options.machine);
+    return {
+      exitCode: 0,
+      stdout: `${JSON.stringify(result)}\n`,
+      stderr: "",
+    };
+  }
+
   const dashboardOptions = parseOptions(options.options);
   let integrations = false;
-  try { integrations = JSON.parse(await readFile(path.join(path.dirname(storePath), "integrations.json"), "utf8")).enabled === true; } catch { /* Opt-in only. */ }
+  let cursorEnabled = false;
+  try {
+    const rawIntegrations = JSON.parse(await readFile(path.join(path.dirname(storePath), "integrations.json"), "utf8"));
+    integrations = rawIntegrations?.enabled === true;
+    cursorEnabled = integrations && rawIntegrations?.cursor !== false;
+  } catch { /* Opt-in only. */ }
 
   if (command === "prepare" || command === "status") {
     // Never takes the writer lock: a long indexer must not block the cached UI.
     const local = await readCommittedSnapshot(storePath);
-    const snapshot = integrations ? await enrichedSnapshot(local, storePath, home) : local;
+    const snapshot = integrations ? await enrichedSnapshot(local, storePath, home, { cursorEnabled }) : local;
     const derived = derive(snapshot, dashboardOptions);
     return {
       exitCode: 0,
@@ -158,11 +204,47 @@ export async function run(argv, environment = {}) {
   }
 
   const collect = collectSnapshot(command, { store: storePath, home, config: options.config });
-  const snapshot = integrations
-    ? await Promise.all([collect, fleetSnapshots(storePath, { refresh: true }), cursorSnapshot(storePath, home, { refresh: true }),
-      collectNudges(path.dirname(storePath), home).catch(() => [])])
-      .then(([local, fleet, cursor, nudges]) => enrichedSnapshot(local, storePath, home, { fleet, cursor, nudges }))
-    : await collect;
+  let snapshot;
+  if (integrations) {
+    const fleetPromise = withTimeoutFallback(
+      fleetSnapshots(storePath, { refresh: true }),
+      // Allow discovery (3 s) and the bounded sync (24 s) to report their result.
+      28000,
+      async () => {
+        const cached = await fleetSnapshots(storePath, { refresh: false });
+        cached.warnings = [...(cached.warnings ?? []), "Remote machine refresh timed out; showing cached machine data."];
+        return cached;
+      },
+    );
+    const cursorPromise = cursorEnabled
+      ? withTimeoutFallback(
+        cursorSnapshot(storePath, home, { refresh: true }),
+        24000, // Desktop export plus one bounded CLI fallback.
+        async () => cursorSnapshot(storePath, home, { refresh: false }),
+      )
+      : Promise.resolve({ rows: [], machines: [], warnings: [] });
+    const [local, fleet, cursor, nudges] = await Promise.all([
+      collect,
+      fleetPromise,
+      cursorPromise,
+      collectNudges(path.dirname(storePath), home).catch(() => []),
+    ]);
+    const netResult = await withTimeoutFallback(
+      inspectMachineNetworks(fleet.machines),
+      6000,
+      async () => null,
+    );
+    if (netResult?.machines) {
+      for (const machine of fleet.machines) {
+        const netInfo = netResult.machines[machine.id];
+        if (netInfo) machine.network = netInfo;
+      }
+      await persistMachineNetworks(storePath, netResult.machines);
+    }
+    snapshot = await enrichedSnapshot(local, storePath, home, { fleet, cursor, nudges, cursorEnabled });
+  } else {
+    snapshot = await collect;
+  }
   const derived = derive(snapshot, dashboardOptions);
   return {
     exitCode: 0,
@@ -172,8 +254,11 @@ export async function run(argv, environment = {}) {
 }
 
 async function enrichedSnapshot(local, storePath, home, supplied = {}) {
+  const cursorEnabled = supplied.cursorEnabled !== false;
   const [fleet, cursor, screams] = await Promise.all([
-    supplied.fleet ?? fleetSnapshots(storePath), supplied.cursor ?? cursorSnapshot(storePath, home), readUserEvents(path.dirname(storePath)),
+    supplied.fleet ?? fleetSnapshots(storePath),
+    supplied.cursor ?? (cursorEnabled ? cursorSnapshot(storePath, home) : Promise.resolve({ rows: [], machines: [], warnings: [] })),
+    readUserEvents(path.dirname(storePath)),
   ]);
   let nudges = supplied.nudges;
   if (!nudges) {

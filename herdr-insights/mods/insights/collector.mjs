@@ -24,7 +24,9 @@ import { progressWriter, readLiveProgress } from "./core/progress.mjs";
 import {
   clearCollectedData,
   emptyScanState,
+  enrichSourceStats,
   ensureStoreMeta,
+  invalidatedBuckets,
   loadStore,
   saveStore,
   snapshotRows,
@@ -106,6 +108,8 @@ function scanView(scan = {}) {
     bytesRead: stats.bytesRead ?? 0,
     decompressedBytes: stats.decompressedBytes ?? 0,
     errors: stats.errors ?? 0,
+    deferred: Object.keys(scan.deferredFiles ?? {}).length,
+    dataAsOf: scan.dataAsOf,
     currentFile: scan.currentFile ?? null,
     pendingFile: scan.pendingFile ?? null,
     workerPid: Number.isInteger(scan.workerPid) ? scan.workerPid : null,
@@ -130,6 +134,8 @@ function buildSnapshot(store, scan, nowIso, loadWarnings = [], loadErrors = 0) {
     ...(scan?.stats ?? {}),
     errors: (scan?.stats?.errors ?? 0) + loadErrors,
   };
+  const rows = snapshotRows(store);
+  const removed = invalidatedBuckets(store, rows);
   return {
     version: 1,
     generatedAt: nowIso,
@@ -137,7 +143,8 @@ function buildSnapshot(store, scan, nowIso, loadWarnings = [], loadErrors = 0) {
     lastCompletedScanAt: store.lastCompletedScanAt ?? null,
     savedAt: store.lastScanAt ?? null,
     config: store.config,
-    rows: snapshotRows(store),
+    rows,
+    ...(removed.length ? { removed } : {}),
     stats,
     sourceStats: scan?.sourceStats ?? undefined,
     scan: scanView(store.scan),
@@ -148,6 +155,7 @@ function buildSnapshot(store, scan, nowIso, loadWarnings = [], loadErrors = 0) {
 function buildSnapshotFromCache(cached, nowIso) {
   const scan = cached.scan ?? {};
   const stats = { ...emptyStats(), ...(scan.stats ?? {}) };
+  const removed = Array.isArray(cached.removed) ? cached.removed : [];
   return {
     version: 1,
     generatedAt: nowIso,
@@ -156,6 +164,7 @@ function buildSnapshotFromCache(cached, nowIso) {
     savedAt: cached.savedAt ?? cached.lastScanAt ?? null,
     config: cached.config ?? {},
     rows: Array.isArray(cached.rows) ? cached.rows : [],
+    ...(removed.length ? { removed } : {}),
     stats,
     sourceStats: scan.sourceStats ?? undefined,
     scan: scanView(scan),
@@ -341,18 +350,26 @@ function updateScanFromResult(store, result, { nowIso, previousStatus }) {
   scan.generation = store.generation;
   scan.processed = result.processed;
   scan.total = result.total;
+  const previousSourceStats = scan.sourceStats;
   scan.stats = result.stats;
-  scan.sourceStats = result.sourceStats;
+  scan.sourceStats = enrichSourceStats(store, result.sourceStats, {
+    complete: Boolean(result.complete && !result.abortedFile),
+    nowIso,
+    previous: previousSourceStats,
+  });
   scan.warnings = result.warnings;
   scan.currentFile = null;
   scan.workerPid = null;
   scan.error = null;
+  if (result.deferredFiles) scan.deferredFiles = result.deferredFiles;
   if (result.abortedFile) {
     scan.status = "partial";
     scan.pendingFile = { ...result.abortedFile, requestedAt: nowIso };
   } else {
     scan.pendingFile = null;
-    if (result.complete) {
+    if (result.complete && result.deferredFiles && (Object.keys(result.deferredFiles).length || result.stats.errors)) {
+      scan.status = "degraded";
+    } else if (result.complete) {
       scan.status = "complete";
       scan.completedAt = nowIso;
     } else {
@@ -372,12 +389,14 @@ async function scanAndPersist(
     budgetMs,
     now,
     testStreamDelayMs,
+    backgroundIndexer = true,
     mode = "collector",
     guard = null,
   },
 ) {
   const previousStatus = store.scan?.status ?? "idle";
   const previousPending = store.scan?.pendingFile ?? null;
+  const previousDeferred = store.scan?.deferredFiles;
   const startedAt = now();
   const deadline = startedAt + Math.max(0, Number(budgetMs) || 0);
   const progress = progressWriter(storePath);
@@ -402,6 +421,8 @@ async function scanAndPersist(
       deadline,
       now,
       mode,
+      priorityFile: backgroundIndexer ? null : previousPending,
+      deferredFiles: backgroundIndexer ? null : (previousDeferred ?? {}),
       streamDelayMs: testStreamDelayMs,
       shouldStop: () => false,
       onProgress: (state) => {
@@ -424,15 +445,22 @@ async function scanAndPersist(
 
   const finishedIso = new Date(now()).toISOString();
   updateScanFromResult(store, result, { nowIso: finishedIso, previousStatus });
+  if (!backgroundIndexer) {
+    // Saving retry metadata is not evidence that usage changed.
+    store.scan.dataAsOf ??= store.lastCompletedScanAt;
+    if (result.dirty && result.stats.filesRead > 0) store.scan.dataAsOf = finishedIso;
+  }
   const pendingChanged = (store.scan.pendingFile?.path ?? null) !== (previousPending?.path ?? null);
-  const completed = Boolean(result.complete);
+  const completed = store.scan.status === "complete";
   const statusChanged = store.scan.status !== previousStatus;
+  const deferredChanged = result.deferredFiles && JSON.stringify(previousDeferred ?? {}) !== JSON.stringify(result.deferredFiles);
   let mustSave = Boolean(
     dirty
     || result.dirty
     || result.stopped
     || statusChanged
     || pendingChanged
+    || deferredChanged
     || loaded?.dirty
   );
   if (completed && !mustSave && store.lastCompletedScanAt === null) mustSave = true;
@@ -440,19 +468,18 @@ async function scanAndPersist(
   const guarded = guard ? await guard() : null;
   if (guarded) return { fenced: true, saved: false };
   if (result.abortedFile) {
-    // Persist the abandoned file marker under the writer lock; the worker is
-    // spawned by the caller only AFTER this lock is released so it can take
-    // ownership immediately instead of exiting on a busy lock.
+    // Save the pending file under the writer lock. A worker can take ownership
+    // after release, or the next remote request can give it a fresh slice.
     await saveStore(storePath, store, { status: "partial", now: finishedIso });
     const snapshot = buildSnapshot(store, result, finishedIso, loaded?.warnings, loaded?.errors);
-    return { snapshot, worker: null, promote: true, saved: true };
+    return { snapshot, worker: null, promote: backgroundIndexer, saved: true };
   }
 
   if (mustSave) {
     if (completed) store.lastCompletedScanAt = finishedIso;
     await saveStore(storePath, store, {
       completed,
-      status: completed ? "complete" : "partial",
+      status: store.scan.status,
       now: finishedIso,
     });
   } else if (completed) {
@@ -505,6 +532,7 @@ async function snapshotWithStore(
     lockWaitMs,
     workerAckMs = DEFAULT_WORKER_ACK_MS,
     testStreamDelayMs = 0,
+    backgroundIndexer = true,
   } = {},
 ) {
   let baseline = null;
@@ -540,7 +568,7 @@ async function snapshotWithStore(
     }
 
     if (await removeStalePendingFile(storePath, store, now)) dirty = true;
-    if (store.scan.pendingFile) {
+    if (backgroundIndexer && store.scan.pendingFile) {
       const nowIso = new Date(now()).toISOString();
       if (dirty) await saveStore(storePath, store, { status: "partial", now: nowIso });
       const snapshot = buildSnapshot(
@@ -560,6 +588,7 @@ async function snapshotWithStore(
       budgetMs,
       now,
       testStreamDelayMs,
+      backgroundIndexer,
       mode: "foreground",
       guard: async () => {
         const fenceAfter = await readEffectiveFence(storePath, { now: now() });
@@ -801,7 +830,7 @@ export async function collectSnapshot(command, options) {
     return busySnapshot(storePath, owner, now);
   }
   return command === "snapshot"
-    ? snapshotWithStore(storePath, home, { ...shared, rebuild: options.rebuild })
+    ? snapshotWithStore(storePath, home, { ...shared, rebuild: options.rebuild, backgroundIndexer: options.backgroundIndexer })
     : configureStore(storePath, home, options.config, { ...shared, rebuild: options.rebuild });
 }
 

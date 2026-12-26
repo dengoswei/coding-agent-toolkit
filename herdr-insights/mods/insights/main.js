@@ -266,6 +266,7 @@ function presentationKey(snapshot, options = {}) {
     period: options.period ?? "all",
     year: options.year ?? null,
     heatmapMode: options.heatmapMode ?? "daily",
+    leadersExpanded: Boolean(options.leadersExpanded),
     selectedDay: options.selectedDay ?? null,
     today: options.today ?? null,
   });
@@ -345,7 +346,8 @@ function sourceStatsText(entry) {
   if (stats.filesRead !== undefined) parts.push(`${statCount(stats.filesRead)} read`);
   if (stats.errors) parts.push(`${statCount(stats.errors)} errors`);
   if (stats.bytesRead) parts.push(statBytes(stats.bytesRead));
-  if (entry.error) parts.push(sanitizeError(entry.error));
+  if (stats.coverage) parts.push(`coverage ${stats.coverage}`);
+  if (stats.syncedAt) parts.push(`synced ${formatTimestamp(stats.syncedAt)}`);
   return parts.join(" · ");
 }
 
@@ -462,6 +464,7 @@ export default class Insights extends View {
     this.period = "all";
     this.year = Number(todayKey().slice(0, 4));
     this.heatmapMode = "daily";
+    this.leadersExpanded = false;
     this.selectedDay = todayKey();
     this.showSettings = false;
     this.openFilter = null;
@@ -507,6 +510,13 @@ export default class Insights extends View {
     this.dashboardWatchdog = null;
     this.refreshWatchdog = null;
     this.saveWatchdog = null;
+    this.cacheTask = null;
+    this.networkTask = null;
+    this.networkChecking = false;
+    this.resettingMachine = null;
+    this.machineNetworks = {};
+    this.networkMessage = null;
+    this.networkError = null;
     this.years = [Number(todayKey().slice(0, 4))];
 
     this.resolveRuntime(cx);
@@ -520,6 +530,7 @@ export default class Insights extends View {
         }
         const name = String(command).replace(/^insights\./, "");
         if (name === "refresh") this.refresh(commandCx);
+        else if (name === "network.check") this.checkMachineNetwork(commandCx);
         else if (name === "settings") this.openSettings(commandCx);
         else if (name === "dashboard") {
           this.showSettings = false;
@@ -565,6 +576,10 @@ export default class Insights extends View {
     try { this.settingsTask?.cancel(); } catch { /* already gone */ }
     try { this.commandTask?.cancel(); } catch { /* already gone */ }
     try { this.runtimeTask?.cancel(); } catch { /* already gone */ }
+    try { this.cacheTask?.cancel(); } catch { /* already gone */ }
+    try { this.networkTask?.cancel(); } catch { /* already gone */ }
+    this.cacheTask = null;
+    this.networkTask = null;
     try { this.refreshInput?.release(); } catch { /* already released */ }
     for (const state of this.sourceInputs.values()) {
       try { state.release(); } catch { /* already released */ }
@@ -701,12 +716,126 @@ export default class Insights extends View {
       }
       if (this.closed) return;
       if (this.nodeBinary) {
+        if (!this.snapshot) this.loadCache(runtimeCx);
         this.refresh(runtimeCx);
         this.schedule(runtimeCx);
       }
       runtimeCx.notify();
     });
     cx.notify();
+  }
+
+  runPresenter(args) {
+    return exec(this.nodeBinary, [this.presenterPath(), ...args]);
+  }
+
+  loadCache(cx) {
+    if (this.closed || !this.runtimeReady || !this.nodeBinary || this.snapshot || this.cacheTask) return;
+    const store = this.storePath();
+    const options = this.dashboardOptions();
+    let task = null;
+    task = cx.spawn(async (cacheCx) => {
+      try {
+        const result = await this.runPresenter([
+          "prepare",
+          "--store",
+          store,
+          "--options",
+          JSON.stringify(options),
+        ]);
+        if (this.closed || this.snapshot || result.code !== 0) return;
+        const payload = parseSnapshot(result.stdout);
+        if (this.closed || this.snapshot || !payload.snapshot) return;
+        this.applySnapshot(payload, cacheCx);
+      } catch {
+        // Cache read is best-effort; refresh surfaces actionable errors if needed.
+      } finally {
+        if (this.cacheTask === task) this.cacheTask = null;
+      }
+    });
+    this.cacheTask = task;
+  }
+
+  checkMachineNetwork(cx) {
+    if (this.closed || !this.runtimeReady || !this.nodeBinary || this.networkChecking || this.resettingMachine) return;
+    this.networkChecking = true;
+    this.networkError = null;
+    this.networkMessage = null;
+    cx.notify();
+    const store = this.storePath();
+    let task = null;
+    task = cx.spawn(async (netCx) => {
+      try {
+        const result = await this.runPresenter(["network", "--store", store]);
+        if (this.closed) return;
+        if (result.code !== 0) throw new Error(resultError(result));
+        const parsed = JSON.parse(String(result.stdout ?? "").trim());
+        if (parsed?.machines && typeof parsed.machines === "object") {
+          this.machineNetworks = { ...(this.machineNetworks ?? {}), ...parsed.machines };
+        }
+        const entries = Object.values(parsed?.machines ?? {});
+        const bad = entries.filter((item) => item?.status && item.status !== "ok");
+        this.networkMessage = entries.length === 0
+          ? "No remote machines configured."
+          : bad.length === 0
+            ? "All remote machine links healthy."
+            : bad.map((item) => `${item.name}: ${item.detail || item.status}`).join(" · ");
+      } catch (error) {
+        if (!this.closed) this.networkError = sanitizeError(error);
+      } finally {
+        if (this.networkTask === task) this.networkTask = null;
+        if (!this.closed) {
+          this.networkChecking = false;
+          netCx.notify();
+        }
+      }
+    });
+    this.networkTask = task;
+  }
+
+  resetMachineNetwork(machine, cx) {
+    if (this.closed || !this.runtimeReady || !this.nodeBinary || !machine?.name) return;
+    if (this.networkChecking || this.resettingMachine) return;
+    this.resettingMachine = machine.id;
+    this.networkError = null;
+    this.networkMessage = null;
+    cx.notify();
+    const store = this.storePath();
+    let task = null;
+    task = cx.spawn(async (resetCx) => {
+      let reconnected = false;
+      try {
+        const result = await this.runPresenter([
+          "reset-network",
+          "--store",
+          store,
+          "--machine",
+          machine.name,
+        ]);
+        if (this.closed) return;
+        if (result.code !== 0) throw new Error(resultError(result));
+        const parsed = JSON.parse(String(result.stdout ?? "").trim());
+        if (parsed?.after) {
+          this.machineNetworks = { ...(this.machineNetworks ?? {}), [machine.id]: parsed.after };
+        }
+        if (parsed?.ok) {
+          reconnected = true;
+          this.networkMessage = parsed.message || `Reconnected ${machine.name}.`;
+        } else {
+          this.networkError = parsed?.message || `Could not reset ${machine.name}.`;
+        }
+      } catch (error) {
+        if (!this.closed) this.networkError = sanitizeError(error);
+      } finally {
+        if (this.networkTask === task) this.networkTask = null;
+        if (!this.closed) {
+          this.resettingMachine = null;
+          resetCx.notify();
+          if (reconnected && !this.busy()) this.refresh(resetCx);
+        }
+      }
+    });
+    this.networkTask = task;
   }
 
   runtimePath() {
@@ -735,6 +864,7 @@ export default class Insights extends View {
       period: this.period,
       year: this.year,
       heatmapMode: this.heatmapMode,
+      leadersExpanded: Boolean(this.leadersExpanded),
       selectedDay: this.selectedDay,
       today: todayKey(),
     };
@@ -826,7 +956,7 @@ export default class Insights extends View {
     const delay = scan.status === "partial" ? 250
       : scan.status === "running" || scan.status === "starting" ? 900
         : scan.status === "reconfiguring" ? 500
-          : this.snapshot?.machines?.some((machine) => ["partial", "running", "pending"].includes(machine.status)) ? 4000 : null;
+          : this.snapshot?.machines?.some((machine) => machine.continuing) ? 4000 : null;
     if (delay === null) {
       this.cancelScanContinue();
       return;
@@ -961,8 +1091,7 @@ export default class Insights extends View {
     let task = null;
     task = cx.spawn(async (prepareCx) => {
       try {
-        const result = await exec(this.nodeBinary, [
-          this.presenterPath(),
+        const result = await this.runPresenter([
           "prepare",
           "--store",
           this.storePath(),
@@ -1023,8 +1152,7 @@ export default class Insights extends View {
       let payload = null;
       let failure = null;
       try {
-        const result = await exec(this.nodeBinary, [
-          presenter,
+        const result = await this.runPresenter([
           "snapshot",
           "--store",
           store,
@@ -1293,8 +1421,7 @@ export default class Insights extends View {
       let payload = null;
       let failure = null;
       try {
-        const result = await exec(this.nodeBinary, [
-          presenter,
+        const result = await this.runPresenter([
           "configure",
           "--store",
           store,
@@ -1549,6 +1676,7 @@ export default class Insights extends View {
       });
     }
     const { config, rowCount, range, lifetime, peak, streaks, heatmap, leaders, selectedDay, selectedTotals, selectedTop, years } = derived;
+    const coverageIssues = derived.coverageIssues ?? [];
 
     return v_flex().w_full().gap(G.lg)
       .child(this.filterMenu("machine", "Data scope", this.filters.machine, derived.facets.machine, config, c, (value, pickCx) => {
@@ -1564,8 +1692,12 @@ export default class Insights extends View {
       .child(this.eventTable(c, "Automatic continuations", derived.eventStats?.nudges ?? [], "Continuations by tool · all trigger sources combined; earlier logs may have been pruned", true))
       .child(this.sectionHeader("Model usage", c))
       .child(this.filtersBar(c, config, range, derived.facets, years))
+      .when(coverageIssues.length > 0, (el) => el.child(notice(c, {
+        title: "Usage data is incomplete",
+        body: coverageIssues.join(" · "),
+      })))
       .when(Boolean(derived.modelSeries?.weeks?.length), (el) => el.child(this.modelChartCard(c, derived.modelSeries)))
-      .child(this.leaderboardCard(c, leaders, range));
+      .child(this.leaderboardCard(c, leaders, range, coverageIssues.length > 0));
   }
 
   sectionHeader(title, c) {
@@ -1574,14 +1706,106 @@ export default class Insights extends View {
       .child(div().flex_1().h(1).bg(c.border));
   }
 
+  networkBadge(net, c) {
+    const status = net?.status ?? null;
+    if (status === "ok") {
+      const parts = ["Net: OK"];
+      if (net.sshIface) parts.push(net.sshIface);
+      const ms = Number.isFinite(net.tcpRttMs) ? Math.round(net.tcpRttMs) : net.latencyMs;
+      if (Number.isFinite(ms)) parts.push(`${ms}ms`);
+      return { text: parts.join(" · "), color: c.done };
+    }
+    if (status === "suboptimal") {
+      const currMs = Number.isFinite(net.tcpRttMs) ? `${Math.round(net.tcpRttMs)}ms` : "";
+      const bestMs = Number.isFinite(net.bestRttMs) ? `${Math.round(net.bestRttMs)}ms` : "";
+      const left = [net.sshIface ?? "?", currMs].filter(Boolean).join(" ");
+      const right = [net.bestIface ?? "?", bestMs].filter(Boolean).join(" ");
+      return { text: `Net: Faster path (${left} → ${right})`, color: c.warning ?? c.accent ?? c.destructive };
+    }
+    if (status === "route_mismatch") {
+      return { text: `Net: Route mismatch (${net.sshIface ?? "?"} → ${net.routeIface ?? "?"})`, color: c.destructive };
+    }
+    if (status === "congested") {
+      return { text: `Net: Congested (SendQ ${formatBytes(net.sendQ ?? 0)})`, color: c.destructive };
+    }
+    if (status === "latency_high") {
+      const iface = net.sshIface ? ` · ${net.sshIface}` : "";
+      const span = Number.isFinite(net.latencyMs) ? ` (${(net.latencyMs / 1000).toFixed(1)}s)` : "";
+      return { text: `Net: Slow${iface}${span}`, color: c.destructive };
+    }
+    if (status === "disconnected") {
+      return { text: "Net: Disconnected", color: c.destructive };
+    }
+    return { text: "Net: —", color: c.dim };
+  }
+
   machineStatus(c) {
-    const machines = this.snapshot?.machines ?? [];
-    return v_flex().w_full().gap(4).children(machines.map((machine, index) => h_flex().w_full().gap(8).items_center()
-      .child(div().flex_1().min_w(0).text_size(T.small).text_color(c.mutedForeground).truncate()
-        .child(`${machine.name}${machine.origin ? ` · ${machine.origin}` : ""} · ${machine.status}${machine.total ? ` · ${machine.processed}/${machine.total} files` : ""}${machine.coverage ? ` · ${machine.coverage}` : ""}`))
-      .child(div().id(`ins-machine-time-${index}`).text_size(T.label).text_color(c.dim)
-        .tooltip(machine.error ?? "Last successful snapshot; history stays when a machine disconnects")
-        .child(machine.syncedAt ? formatTimestamp(machine.syncedAt) : ""))));
+    const machines = (this.snapshot?.machines ?? []).filter((machine) => machine.status !== "retired");
+    const networks = this.machineNetworks ?? {};
+    const netBusy = Boolean(this.networkChecking || this.resettingMachine);
+    return v_flex().w_full().gap(4)
+      .children(machines.map((machine, index) => {
+        const isRemote = typeof machine.id === "string" && machine.id.startsWith("remote:");
+        const net = isRemote ? (networks[machine.id] ?? machine.network ?? null) : null;
+        const badge = isRemote ? this.networkBadge(net, c) : null;
+        const pathSummary = Array.isArray(net?.pathCandidates) && net.pathCandidates.length
+          ? `Paths: ${net.pathCandidates.map((p) => `${p.iface} ${p.ok && Number.isFinite(p.rttMs) ? `${Math.round(p.rttMs)}ms` : (p.error || "fail")}`).join(", ")}`
+          : null;
+        const netTooltip = net
+          ? [
+            net.detail,
+            net.sshIface ? `SSH: ${net.sshIface} (${net.localIp ?? "?"})` : null,
+            Number.isFinite(net.tcpRttMs) ? `TCP RTT: ${Math.round(net.tcpRttMs)} ms` : null,
+            net.bestIface ? `Best path: ${net.bestIface}${Number.isFinite(net.bestRttMs) ? ` (${Math.round(net.bestRttMs)} ms)` : ""}` : null,
+            pathSummary,
+            net.routeIface ? `Route: ${net.routeIface} (${net.routeIp ?? "?"})` : null,
+            Number.isFinite(net.sendQ) ? `SendQ: ${formatInt(net.sendQ)} B` : null,
+            Number.isFinite(net.latencyMs) ? `hc ls: ${net.latencyMs} ms` : null,
+            net.checkedAt ? `Checked: ${formatTimestamp(net.checkedAt)}` : null,
+          ].filter(Boolean).join("\n")
+          : "Network status not checked yet";
+        const resetting = this.resettingMachine === machine.id;
+        const syncLabel = machine.syncedAt
+          ? `Synced ${formatTimestamp(machine.syncedAt)}`
+          : machine.dataAsOf
+            ? `Data: ${formatTimestamp(machine.dataAsOf)}`
+            : "Not synced yet";
+        const machineSummary = [
+          machine.name,
+          machine.origin || null,
+          machine.status,
+          machine.total ? `${formatInt(machine.processed ?? 0)}/${formatInt(machine.total)} files` : null,
+          machine.coverage || null,
+        ].filter(Boolean).join(" · ");
+        return v_flex().w_full().gap(2)
+          .child(h_flex().w_full().flex_wrap().gap(8).items_center()
+            .child(div().flex_1().min_w(0).text_size(T.small).text_color(c.mutedForeground).truncate()
+              .child(machineSummary))
+            .when(Boolean(badge), (el) => el.child(div().id(`ins-machine-net-${index}`).text_size(T.label).text_color(badge.color)
+              .tooltip(netTooltip).child(badge.text)))
+            .child(div().id(`ins-machine-time-${index}`).text_size(T.label).text_color(machine.error ? c.destructive : c.dim)
+              .tooltip([
+                machine.error,
+                `Last sync: ${formatTimestamp(machine.syncedAt) || "unknown"}`,
+                machine.dataAsOf ? `Data as of: ${formatTimestamp(machine.dataAsOf)}` : null,
+                machine.coverage ? `Coverage: ${machine.coverage}` : null,
+                machine.lastCompletedScanAt ? `Last full scan: ${formatTimestamp(machine.lastCompletedScanAt)}` : null,
+              ].filter(Boolean).join("\n"))
+              .child(syncLabel))
+            .when(isRemote, (el) => el.child(h_flex().gap(G.xs).items_center()
+              .child(button(`ins-net-check-${index}`, this.networkChecking ? "Checking…" : "Check", (_event, clickCx) => this.checkMachineNetwork(clickCx), c, {
+                disabled: netBusy || !this.runtimeReady || !this.nodeBinary,
+                variant: "ghost",
+              }))
+              .child(button(`ins-net-reset-${index}`, resetting ? "Resetting…" : "Reset", (_event, clickCx) => this.resetMachineNetwork(machine, clickCx), c, {
+                disabled: netBusy || !this.runtimeReady || !this.nodeBinary,
+                variant: "outline",
+              })))))
+          .when(Boolean(machine.error), (el) => el.child(div().id(`ins-machine-error-${index}`)
+            .text_size(T.label).text_color(c.destructive).child(sanitizeError(machine.error))));
+      }))
+      .when(Boolean(this.networkError), (el) => el.child(div().text_size(T.label).text_color(c.destructive).child(this.networkError)))
+      .when(Boolean(!this.networkError && this.networkMessage), (el) => el.child(div().text_size(T.label).text_color(c.done).child(this.networkMessage)));
   }
 
   eventTable(c, title, rows, description, nudge = false) {
@@ -1603,8 +1827,8 @@ export default class Insights extends View {
     // so it reads as page navigation instead of a floating section.
     return h_flex().w_full().flex_wrap().gap(G.sm).items_center()
       .child(segmented("ins-period", [
-        { key: "week", label: "Week" },
-        { key: "month", label: "Month" },
+        { key: "week", label: "Last 7 days" },
+        { key: "month", label: "Last 30 days" },
         { key: "year", label: "Year" },
         { key: "all", label: "All" },
       ], this.period, (key, changeCx) => this.setPeriod(key, changeCx), c))
@@ -1856,7 +2080,7 @@ export default class Insights extends View {
       ));
 
     const axisLabel = (text) => div().text_size(9).text_color(c.dim).child(text);
-    const labelStep = Math.ceil(weeks.length / 6);
+    const labelStep = weeks.length <= 7 ? 1 : Math.ceil(weeks.length / 6);
     const legend = h_flex().w_full().flex_wrap().gap_x(G.lg).gap_y(G.xs).items_center()
       .children(series.models.map((name) => h_flex().items_center().gap(G.xs)
         .child(div().size(8).flex_none().rounded_full().bg(colors.get(name) ?? OTHER_CHART_COLOR))
@@ -1886,7 +2110,7 @@ export default class Insights extends View {
         .child(legend)));
   }
 
-  leaderboardCard(c, leaders, range) {
+  leaderboardCard(c, leaders, range, incomplete = false) {
     const entries = leaders.entries;
     const half = Math.ceil(entries.length / 2);
     const left = entries.slice(0, half);
@@ -1921,7 +2145,7 @@ export default class Insights extends View {
     };
 
     const empty = v_flex().w_full().items_center().gap(G.sm).p(G.lg)
-      .child(div().text_size(12).font_medium().text_color(c.text).child("No usage in this period"))
+      .child(div().text_size(12).font_medium().text_color(c.text).child(incomplete ? "No usage available for this period" : "No usage in this period"))
       .child(bodyText("Try All time, another year, or clear the filters.", c))
       .child(button("ins-leaders-all", "Show all time", (_event, clickCx) => {
         this.setPeriod("all", clickCx);
@@ -1931,18 +2155,46 @@ export default class Insights extends View {
     const column = (items) => v_flex().flex_basis(LEADERBOARD_COLUMN_BASIS).flex_grow(1).min_w(0).gap(0)
       .children(items.map((entry) => row(entry)));
 
+    const expanded = Boolean(this.leadersExpanded);
+    const totalGroups = leaders.totalGroups ?? entries.length;
+    const hiddenGroups = Math.max(0, leaders.hiddenGroups ?? (totalGroups - entries.length));
+    const shownTokens = entries.reduce((sum, entry) => sum + (Number(entry.tokens) || 0), 0);
+    const hiddenTokens = leaders.hiddenTokens ?? Math.max(0, (leaders.totalTokens ?? 0) - shownTokens);
+    const subtitleParts = [
+      range.label,
+      `${formatCompact(leaders.totalTokens)} tokens`,
+      `${formatInt(leaders.totalSessions)} sessions`,
+    ];
+    if (hiddenGroups > 0) subtitleParts.push(`top ${formatInt(entries.length)} of ${formatInt(totalGroups)} models`);
+    else if (expanded && totalGroups > 10) subtitleParts.push(`all ${formatInt(entries.length)} models`);
+
     return card(c).gap(G.md)
-      .child(cardHeader(
-        "Model Usage",
-        `${range.label} · ${formatCompact(leaders.totalTokens)} tokens · ${formatInt(leaders.totalSessions)} sessions`,
-        c,
-      ))
+      .child(cardHeader("Model Usage", subtitleParts.join(" · "), c))
       .when(entries.length === 0, (el) => el.child(empty))
       .when(entries.length > 0, (el) => el.child(h_flex().w_full().flex_wrap().items_start().gap_x(G.xl)
         .child(column(left))
         .when(right.length > 0, (inner) => inner.child(column(right)))))
-      .when(leaders.totalGroups > entries.length, (el) => el.child(mutedText(
-        `Showing top ${entries.length} of ${leaders.totalGroups} by tokens.`, c)));
+      .when(hiddenGroups > 0 || (expanded && totalGroups > 10), (el) => el.child(
+        inset(c, G.sm, G.sm)
+          .child(h_flex().w_full().flex_wrap().gap(G.sm).items_center().justify_between()
+            .child(h_flex().flex_1().min_w(0).gap(G.sm).items_center()
+              .when(hiddenGroups > 0, (dot) => dot.child(div().size(7).flex_none().rounded_full().bg(c.accent)))
+              .child(div().text_size(T.small).text_color(hiddenGroups > 0 ? c.text : c.mutedForeground)
+                .child(hiddenGroups > 0
+                  ? `Showing top ${formatInt(entries.length)} of ${formatInt(totalGroups)} models · ${formatInt(hiddenGroups)} lower-ranked ${hiddenGroups === 1 ? "model" : "models"} (${formatCompact(hiddenTokens)} tokens) hidden`
+                  : `Showing all ${formatInt(entries.length)} models`)))
+            .child(button(
+              "ins-leaders-toggle",
+              expanded ? "Show top 10" : `Show all ${formatInt(totalGroups)} models`,
+              (_event, clickCx) => {
+                this.leadersExpanded = !this.leadersExpanded;
+                this.scheduleDashboard(clickCx, { force: true });
+                clickCx.notify();
+              },
+              c,
+              { variant: "outline" },
+            ))),
+      ));
   }
 
   statusCard(c, snapshot, config) {
@@ -1970,16 +2222,19 @@ export default class Insights extends View {
           const entry = sourceStatEntry(snapshot, source);
           const status = entry?.status || (source?.enabled === false ? "disabled" : "enabled");
           const statsText = sourceStatsText(entry);
-          return h_flex().w_full().gap(G.sm).items_center().py(2)
+          const errorText = entry?.error ? sanitizeError(entry.error) : "";
+          return v_flex().w_full().gap(2).py(2)
             .opacity(source?.enabled === false ? 0.55 : 1)
-            .child(div().size(6).flex_none().rounded_full().bg(sourceStatusColor(status, c)))
-            .child(v_flex().flex_1().min_w(0).gap(1)
-              .child(div().text_size(T.body).text_color(c.text).child(source?.label || source?.adapter || `Source ${index + 1}`))
-              .child(div().text_size(T.label).text_color(c.dim).truncate()
-                .child([(Array.isArray(source?.roots) ? source.roots.join(" · ") : ""), statsText].filter(Boolean).join(" · ") || "No roots configured")))
-            .child(v_flex().items_end().gap(1)
-              .child(div().text_size(9).text_color(sourceStatusColor(status, c)).child(sourceStatusLabel(status)))
-              .child(div().text_size(9).text_color(c.dim).child(source?.adapter || "")));
+            .child(h_flex().w_full().gap(G.sm).items_center()
+              .child(div().size(6).flex_none().rounded_full().bg(sourceStatusColor(status, c)))
+              .child(v_flex().flex_1().min_w(0).gap(1)
+                .child(div().text_size(T.body).text_color(c.text).child(source?.label || source?.adapter || `Source ${index + 1}`))
+                .child(div().text_size(T.label).text_color(c.dim).truncate()
+                  .child([(Array.isArray(source?.roots) ? source.roots.join(" · ") : ""), statsText].filter(Boolean).join(" · ") || "No roots configured")))
+              .child(v_flex().items_end().gap(1)
+                .child(div().text_size(9).text_color(sourceStatusColor(status, c)).child(sourceStatusLabel(status)))
+                .child(div().text_size(9).text_color(c.dim).child(source?.adapter || ""))))
+            .when(Boolean(errorText), (el) => el.child(div().pl(14).text_size(T.label).text_color(c.destructive).child(errorText)));
         })))
       .when(sources.length === 0, (el) => el.child(mutedText("No sources configured.", c)))
       .child(v_flex().w_full().gap(G.xs)

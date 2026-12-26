@@ -96,6 +96,7 @@ const svg = () => globalThis.__insightsTestNative.create("svg");`)
     /^import \{[^}]*\} from "gpui-base";$/m,
     `const InputState = globalThis.__insightsTestInputState;
 const EditorState = globalThis.__insightsTestEditorState;
+const Popover = { new: () => globalThis.__insightsTestNative.create("Popover") };
 const v_flex = () => globalThis.__insightsTestNative.create("v_flex");
 const h_flex = () => globalThis.__insightsTestNative.create("h_flex");
 const Button = { new: (id) => globalThis.__insightsTestNative.create("Button") };`,
@@ -307,7 +308,8 @@ test("native mod keeps timers and shell use inside the Herdr contract", () => {
   assert.doesNotMatch(mainSource, /--rebuild/);
   assert.match(mainSource, /readTextFile\(this\.runtimePath\(\)\)/);
   assert.match(mainSource, /mods\/insights\/runtime\.json/);
-  assert.equal((mainSource.match(/exec\(this\.nodeBinary, \[/g) ?? []).length, 3);
+  assert.equal((mainSource.match(/exec\(this\.nodeBinary, \[/g) ?? []).length, 1);
+  assert.match(mainSource, /runPresenter\(/);
   assert.match(mainSource, /presenter\.mjs/);
   assert.match(mainSource, /"prepare"/);
   assert.match(mainSource, /timer\.after\(0/);
@@ -459,17 +461,18 @@ test("init reads the runtime config once and waits before the first snapshot", a
   await flush();
   await flush();
   assert.equal(instance.nodeBinary, "node", "manual-copy installs fall back to node on PATH");
-  assert.equal(state.execCalls.length, 1);
+  assert.deepEqual(state.execCalls.map((call) => call.args[1]), ["prepare", "snapshot"]);
   assert.equal(state.execCalls[0].command, "node");
-  assert.equal(state.execCalls[0].args[1], "snapshot");
+  assert.equal(state.execCalls[1].command, "node");
   assert.equal(calls.timers.length, 2, "the refresh interval plus the scan progress poll");
 
   instance.refresh(cx);
   await flush();
   await flush();
   assert.equal(state.runtimeReads.length, 1, "refresh must not reread runtime.json");
-  assert.equal(state.execCalls.length, 2);
-  assert.equal(state.execCalls[1].command, "node");
+  assert.equal(state.execCalls.length, 3);
+  assert.equal(state.execCalls[2].command, "node");
+  assert.equal(state.execCalls[2].args[1], "snapshot");
   instance.close();
 });
 
@@ -484,15 +487,14 @@ test("snapshot and configure both launch the installed Node executable", async (
   await flush();
   await flush();
   assert.equal(instance.nodeBinary, node);
-  assert.equal(state.execCalls.length, 1);
+  assert.deepEqual(state.execCalls.map((call) => call.args[1]), ["prepare", "snapshot"]);
 
   instance.saveConfig(cx);
   await flush();
   await flush();
   await flush();
-  assert.deepEqual(state.execCalls.map((call) => call.command), [node, node]);
-  assert.equal(state.execCalls[0].args[1], "snapshot");
-  assert.equal(state.execCalls[1].args[1], "configure");
+  assert.deepEqual(state.execCalls.map((call) => call.command), [node, node, node]);
+  assert.deepEqual(state.execCalls.map((call) => call.args[1]), ["prepare", "snapshot", "configure"]);
   instance.close();
 });
 
@@ -708,6 +710,28 @@ test("model usage leaderboard is models-only with ranked change rows", () => {
   assert.deepEqual(valueColumn.childNodes[1].childNodes, ["—"], "no previous period shows a dash");
 });
 
+test("model usage distinguishes an incomplete remote scan from an empty period", () => {
+  const instance = blankInstance();
+  const c = ui.tokens({});
+  const snapshot = { ...savedSnapshot(), rows: [], machines: [{
+    id: "remote:fixture", name: "Devbox", status: "degraded", coverageIssue: "1 scan error (antigravity: 1)",
+  }] };
+  instance.snapshot = snapshot;
+  const renderText = (node) => typeof node === "string" ? [node] : (node?.childNodes ?? []).flatMap(renderText);
+  const render = (machine) => {
+    instance.filters = { machine };
+    instance.dashboard = compactDashboard(deriveDashboard(snapshot, { filters: instance.filters, today: "2024-01-10" }));
+    return renderText(instance.dashboardView(c));
+  };
+  const all = render("all");
+  assert.ok(all.includes("Usage data is incomplete"));
+  assert.ok(all.includes("Devbox: 1 scan error (antigravity: 1)"));
+  assert.ok(all.includes("No usage available for this period"));
+  const local = render("local");
+  assert.ok(!local.includes("Usage data is incomplete"));
+  assert.ok(local.includes("No usage in this period"));
+});
+
 test("model usage wraps into columns instead of switching on a pane width", () => {
   const instance = blankInstance();
   const c = ui.tokens({
@@ -797,6 +821,22 @@ test("model chart card renders stacked weekly bars, axis labels and a legend", (
   assert.equal(legend.childNodes.length, series.models.length, "one legend entry per model");
 });
 
+test("Sunday model usage renders seven daily columns with every date labeled", () => {
+  const instance = blankInstance();
+  const c = ui.tokens({});
+  const dashboard = deriveDashboard({ config: { weekStartsOn: 0 }, rows: [
+    { day: "2026-11-09", model: "model-a", tokens: { input: 100 } },
+    { day: "2026-11-15", model: "model-a", tokens: { input: 20 } },
+  ] }, { period: "week", today: "2026-11-15" });
+  const card = instance.modelChartCard(c, dashboard.modelSeries);
+  const chart = card.childNodes[1];
+  assert.equal(chart.childNodes[0].childNodes[1].childNodes.length, 7);
+  const labels = chart.childNodes[1].childNodes[1].childNodes;
+  assert.deepEqual(labels.map((node) => node.childNodes[0]), ["Nov 9", "Nov 10", "Nov 11", "Nov 12", "Nov 13", "Nov 14", "Nov 15"]);
+  assert.equal(dashboard.modelSeries.windowTotal, 120);
+  assert.equal(dashboard.modelSeries.label, "Last 7 days · Nov 9 – Nov 15");
+});
+
 test("stat grids top-align rows when optional notes change sibling heights", () => {
   const instance = blankInstance();
   const c = ui.tokens({
@@ -870,7 +910,7 @@ test("initial async snapshot publishes the dashboard before settings host contro
   await flush();
   await flush();
 
-  assert.equal(state.execCalls.length, 1);
+  assert.deepEqual(state.execCalls.map((call) => call.args[1]), ["prepare", "snapshot"]);
   assert.equal(instance.snapshot?.rowCount, 0);
   assert.equal(instance.dashboard?.period, "all");
   assert.equal(instance.dashboardKey !== null, true);
@@ -1021,7 +1061,7 @@ test("async presentation refresh clears busy state and exposes a finite error", 
   await flush();
   await flush();
   await flush();
-  assert.equal(state.execCalls.length, 1);
+  assert.deepEqual(state.execCalls.map((call) => call.args[1]), ["prepare", "snapshot"]);
   assert.equal(instance.loading, false);
   assert.equal(instance.busy(), false);
   assert.match(instance.error, /scan failed/);
@@ -1065,9 +1105,14 @@ test("filter changes coalesce while a presentation prepare is in flight", async 
 
   await flush();
   await flush();
-  assert.equal(state.execCalls.length, 1);
+  assert.deepEqual(state.execCalls.map((call) => call.args[1]), ["prepare", "snapshot"]);
   assert.equal(instance.dashboard?.period, "all");
   assert.equal(instance.loading, false);
+  if (pending.length) {
+    const startupPrep = pending.shift();
+    startupPrep.resolve({ code: 0, stdout: JSON.stringify(presentationFor(snapshot, startupPrep.options, "prepare")), stderr: "" });
+    await flush();
+  }
 
   instance.setPeriod("week", cx);
   await calls.runAfter();
@@ -1120,7 +1165,7 @@ test("a failed prepare leaves the old dashboard and a retryable error", async ()
 
   await flush();
   await flush();
-  assert.equal(state.execCalls.length, 1);
+  assert.deepEqual(state.execCalls.map((call) => call.args[1]), ["prepare", "snapshot"]);
 
   instance.setPeriod("week", cx);
   await calls.runAfter();
@@ -1419,4 +1464,209 @@ test("running worker status shows current file and decoded bytes", () => {
   assert.match(label, /Indexing 3 of 10 files/);
   assert.match(label, /open-giant\.jsonl\.zst/, "the live file is visible");
   assert.match(label, /decoded/, "in-progress decoded bytes are visible");
+});
+
+test("cache-first startup opens the cached dashboard immediately even when snapshot hangs or fails", async () => {
+  const cached = savedSnapshot();
+  cached.rows = [{ ...rowTemplate(), tokens: { input: 42, output: 8, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 50 } }];
+  function rowTemplate() {
+    return { day: "2024-01-10", session: "s1", harness: "codex", provider: "openai", model: "model-a", project: "", messages: 1, activeMs: 0, longestTaskMs: 0 };
+  }
+  useHerdr({
+    readTextFile: () => JSON.stringify({ node: "/test/node" }),
+    execResult: (_command, args) => {
+      if (args[1] === "prepare") {
+        return { code: 0, stdout: JSON.stringify(presentationFor(cached, optionArgument(args), "prepare")), stderr: "" };
+      }
+      return new Promise(() => {});
+    },
+  });
+  const { cx } = liveCx();
+  const instance = new Insights();
+  instance.init({}, cx);
+  await flush();
+  await flush();
+  await flush();
+  assert.ok(instance.snapshot, "cached snapshot must publish even while live snapshot hangs");
+  assert.equal(instance.dashboard?.lifetime?.total, 50);
+  assert.equal(instance.loading, true, "background live refresh continues");
+
+  useHerdr({
+    readTextFile: () => JSON.stringify({ node: "/test/node" }),
+    execResult: (_command, args) => {
+      if (args[1] === "prepare") {
+        return { code: 0, stdout: JSON.stringify(presentationFor(cached, optionArgument(args), "prepare")), stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "ssh offline" };
+    },
+  });
+  const { cx: cx2 } = liveCx();
+  const offlineInstance = new Insights();
+  offlineInstance.init({}, cx2);
+  await flush();
+  await flush();
+  await flush();
+  assert.ok(offlineInstance.snapshot, "cached snapshot survives live snapshot error");
+  assert.equal(offlineInstance.dashboard?.lifetime?.total, 50);
+  assert.match(offlineInstance.error, /ssh offline/);
+  instance.close();
+  offlineInstance.close();
+});
+
+test("machineStatus renders network states and Check/Reset buttons invoke presenter without wiping cache", async () => {
+  const renderText = (node) => typeof node === "string" ? [node] : (node?.childNodes ?? []).flatMap(renderText);
+  const findButton = (node, label) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.calls?.some(([name, args]) => name === "accessibility_label" && args[0] === label)) return node;
+    for (const child of node.childNodes ?? []) {
+      const found = findButton(child, label);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  const state = useHerdr({
+    execResult: (_command, args) => {
+      if (args[1] === "network") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            version: 1,
+            kind: "insights-network",
+            checkedAt: "2024-01-10T12:00:00Z",
+            machines: {
+              "remote:m1": { id: "remote:m1", name: "devbox-1", status: "ok", sshIface: "utun6", latencyMs: 380 },
+            },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[1] === "reset-network") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            version: 1,
+            kind: "insights-network-reset",
+            ok: true,
+            machine: "devbox-1",
+            id: "remote:m1",
+            action: "reconnected",
+            message: "Reconnected SSH (en0 -> utun6, 390ms).",
+            after: { id: "remote:m1", name: "devbox-1", status: "ok", sshIface: "utun6", latencyMs: 390 },
+          }),
+          stderr: "",
+        };
+      }
+      return { code: 0, stdout: JSON.stringify(presentationFor(savedSnapshot(), optionArgument(args), args[1])), stderr: "" };
+    },
+  });
+
+  const instance = blankInstance();
+  instance.sourceInputs = new Map();
+  const c = ui.tokens({});
+  instance.snapshot = {
+    ...savedSnapshot(),
+    machines: [
+      { id: "local", name: "This Mac", status: "complete" },
+      { id: "remote:m1", name: "devbox-1", status: "complete", network: { status: "route_mismatch", sshIface: "en0", routeIface: "utun6" } },
+      { id: "remote:m2", name: "devbox-2", status: "complete", network: { status: "congested", sendQ: 4096 } },
+      { id: "remote:m3", name: "devbox-3", status: "offline", network: { status: "disconnected" } },
+    ],
+  };
+
+  const view = instance.machineStatus(c);
+  const text = renderText(view);
+  assert.ok(text.includes("Net: Route mismatch (en0 → utun6)"));
+  assert.ok(text.includes("Net: Congested (SendQ 4 KB)"));
+  assert.ok(text.includes("Net: Disconnected"));
+
+  const { cx } = liveCx();
+  const checkBtn = findButton(view, "Check");
+  assert.ok(checkBtn);
+  checkBtn.calls.find(([name]) => name === "on_click")[1][0]({}, cx);
+  await flush();
+  await flush();
+  assert.equal(state.execCalls.at(-1).args[1], "network");
+  assert.equal(instance.machineNetworks["remote:m1"].status, "ok");
+
+  const view2 = instance.machineStatus(c);
+  assert.ok(renderText(view2).includes("Net: OK · utun6 · 380ms"));
+
+  const resetBtn = findButton(view2, "Reset");
+  assert.ok(resetBtn);
+  resetBtn.calls.find(([name]) => name === "on_click")[1][0]({}, cx);
+  await flush();
+  await flush();
+  assert.ok(state.execCalls.some((call) => call.args[1] === "reset-network" && call.args.includes("devbox-1")));
+  assert.equal(instance.machineNetworks["remote:m1"].latencyMs, 390);
+  assert.match(instance.networkMessage, /Reconnected SSH/);
+  assert.ok(instance.snapshot, "cached snapshot stays intact across network check and reset");
+});
+
+test("leaderboardCard exposes hidden-model notice and toggles all models", () => {
+  const renderText = (node) => typeof node === "string" ? [node] : (node?.childNodes ?? []).flatMap(renderText);
+  const findButton = (node, label) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.calls?.some(([name, args]) => name === "accessibility_label" && args[0] === label)) return node;
+    for (const child of node.childNodes ?? []) {
+      const found = findButton(child, label);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  const rows = Array.from({ length: 15 }, (_, index) => ({
+    day: "2026-12-16",
+    session: `s-${index}`,
+    harness: "pi",
+    provider: "p-one",
+    model: `model-${index + 1}`,
+    project: "/repo",
+    tokens: { input: (15 - index) * 100, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }));
+  const instance = blankInstance();
+  instance.snapshot = savedSnapshot();
+  const c = ui.tokens({});
+
+  const collapsed = compactDashboard(deriveDashboard({ version: 1, config: {}, rows }, { today: "2026-12-17", period: "week" }));
+  const card = instance.leaderboardCard(c, collapsed.leaders, collapsed.range);
+  const text = renderText(card).join(" ");
+  assert.match(text, /Showing top 10 of 15 models · 5 lower-ranked models/);
+
+  const toggleBtn = findButton(card, "Show all 15 models");
+  assert.ok(toggleBtn);
+  let scheduled = 0;
+  instance.scheduleDashboard = () => { scheduled += 1; };
+  const { cx } = liveCx();
+  toggleBtn.calls.find(([name]) => name === "on_click")[1][0]({}, cx);
+  assert.equal(instance.leadersExpanded, true);
+  assert.equal(scheduled, 1);
+
+  const expanded = compactDashboard(deriveDashboard({ version: 1, config: {}, rows }, {
+    today: "2026-12-17",
+    period: "week",
+    leadersExpanded: true,
+  }));
+  const expandedCard = instance.leaderboardCard(c, expanded.leaders, expanded.range);
+  const expandedText = renderText(expandedCard).join(" ");
+  assert.match(expandedText, /model-13/);
+  assert.match(expandedText, /Showing all 15 models/);
+  assert.ok(findButton(expandedCard, "Show top 10"));
+});
+
+test("machineStatus renders last sync time, coverage, and visible error text", () => {
+  const renderText = (node) => typeof node === "string" ? [node] : (node?.childNodes ?? []).flatMap(renderText);
+  const instance = blankInstance();
+  const c = ui.tokens({});
+  instance.snapshot = {
+    ...savedSnapshot(),
+    machines: [
+      { id: "local", name: "This Mac", status: "complete", syncedAt: "2026-12-16T12:00:00Z", coverage: "2026-11-01 – 2026-12-17", processed: 10, total: 10 },
+      { id: "cursor-account", name: "Cursor account", origin: "account billing data", status: "stale", syncedAt: "2026-12-15T12:00:00Z", coverage: "2026-09-04 – 2026-12-15", error: "Malformed Cursor usage CSV; showing retained billing data." },
+    ],
+  };
+  const text = renderText(instance.machineStatus(c)).join(" ");
+  assert.match(text, /2026-11-01 – 2026-12-17/);
+  assert.match(text, /Synced /);
+  assert.match(text, /Malformed Cursor usage CSV; showing retained billing data\./);
 });
